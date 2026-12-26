@@ -1,14 +1,21 @@
 //! Reads the JSON lines `cargo check` prints and decides what they mean.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::PathBuf,
+};
 
 use serde_json::Value;
 
-use crate::report::{Diagnostic, Outcome};
+use crate::report::{Diagnostic, Outcome, UncheckedReason};
 
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
     pub own: Vec<Diagnostic>,
+    unique: HashSet<Diagnostic>,
+    pub checked: BTreeSet<String>,
+    pub scripts: BTreeMap<PathBuf, String>,
+    pub reason_code: Option<UncheckedReason>,
     /// Dependencies whose Rust code did not compile.
     pub broken_dependencies: BTreeSet<String>,
     pub finished: Option<bool>,
@@ -22,6 +29,26 @@ impl Seen {
         };
         match value["reason"].as_str() {
             Some("build-finished") => self.finished = value["success"].as_bool(),
+            Some("build-script-executed") => {
+                if let (Some(out), Some(id)) =
+                    (value["out_dir"].as_str(), value["package_id"].as_str())
+                {
+                    self.scripts.insert(out.into(), package_name(id));
+                }
+            }
+            Some("compiler-artifact") => {
+                let target = &value["target"];
+                if let (Some(id), Some(kind), Some(name)) = (
+                    value["package_id"].as_str(),
+                    target["kind"][0].as_str(),
+                    target["name"].as_str(),
+                ) && members.contains(id)
+                    && kind != "custom-build"
+                {
+                    self.checked
+                        .insert(format!("{} {kind} {name}", package_name(id)));
+                }
+            }
             Some("compiler-message") => self.message(&value, members),
             _ => {}
         }
@@ -62,25 +89,41 @@ impl Seen {
             rendered: text(&message["rendered"]),
         };
         // A library is compiled again for its tests and reports the same thing twice.
-        if !self.own.contains(&found) {
+        if self.unique.insert(found.clone()) {
             self.own.push(found);
         }
     }
 
     /// The outcome and, when there is no answer, the reason.
     pub fn judge(
-        &self,
+        &mut self,
         succeeded: bool,
         deny_warnings: bool,
         stderr: &str,
     ) -> (Outcome, Option<String>) {
         let has = |level: &str| self.own.iter().any(|found| found.level == level);
-        if has("error") || (deny_warnings && has("warning")) {
+        use UncheckedReason::*;
+        if has("error") {
             return (Outcome::Failed, None);
         }
-        if succeeded && self.finished == Some(true) {
-            return (Outcome::Passed, None);
+        if succeeded && self.finished == Some(true) && self.broken_dependencies.is_empty() {
+            if self.checked.is_empty() {
+                self.reason_code = Some(NoWorkspaceArtifact);
+                return (Outcome::Unchecked, Some("Cargo checked no workspace targets. Check package selection and required features.".into()));
+            }
+            return if deny_warnings && has("warning") {
+                (Outcome::Failed, None)
+            } else {
+                (Outcome::Passed, None)
+            };
         }
+        self.reason_code = Some(if !self.broken_dependencies.is_empty() {
+            DependencyFailure
+        } else if stderr.contains("failed to run custom build command") {
+            BuildScriptFailure
+        } else {
+            IncompleteBuild
+        });
         let reason = if self.broken_dependencies.is_empty() {
             stopped_by(stderr)
         } else {
@@ -161,7 +204,7 @@ mod tests {
 
     #[test]
     fn an_error_in_the_project_fails_and_is_listed_once() {
-        let seen = seen(&[
+        let mut seen = seen(&[
             message(OWN, "error"),
             message(OWN, "error"),
             finished(false),
@@ -175,7 +218,7 @@ mod tests {
     #[test]
     fn an_error_in_a_dependency_is_no_answer_about_the_project() {
         let id = "registry+https://github.com/rust-lang/crates.io-index#zlib@1.2.3";
-        let seen = seen(&[message(id, "error"), finished(false)]);
+        let mut seen = seen(&[message(id, "error"), finished(false)]);
         let (outcome, reason) = seen.judge(false, false, "");
         assert_eq!(outcome, Outcome::Unchecked);
         assert!(reason.unwrap().ends_with(": zlib"));
@@ -184,9 +227,14 @@ mod tests {
 
     #[test]
     fn warnings_fail_only_when_denied() {
-        let seen = seen(&[message(OWN, "warning"), finished(true)]);
+        let mut seen = seen(&[
+            message(OWN, "warning"),
+            serde_json::json!({"reason":"compiler-artifact","package_id":OWN,"target":{"name":"app","kind":["lib"]}}),
+            finished(true),
+        ]);
         assert_eq!(seen.judge(true, false, "").0, Outcome::Passed);
         assert_eq!(seen.judge(true, true, "").0, Outcome::Failed);
+        assert_eq!(seen.judge(false, true, "").0, Outcome::Unchecked);
     }
 
     #[test]

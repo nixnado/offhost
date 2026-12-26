@@ -48,9 +48,13 @@ fn a_project_with_c_code_passes_where_plain_cargo_check_stops() {
             report["stand_ins"],
             serde_json::json!(["C archiver", "C compiler"])
         );
+        assert_eq!(
+            report["stand_ins_by_package"]["native"],
+            report["stand_ins"]
+        );
         // The second run does not start the build script again and still says what was assumed.
         assert_eq!(
-            project.offhost(&["--target", target]).target(0)["stand_ins"],
+            project.offhost(&["--target", target]).target(0)["stand_ins_by_package"]["native"],
             report["stand_ins"]
         );
     }
@@ -215,4 +219,328 @@ fn options_offhost_sets_itself_and_broken_projects_are_refused() {
     }
     project.write("app/Cargo.toml", "not toml");
     assert_eq!(project.offhost(&[]).code, 2);
+}
+
+#[test]
+fn skipped_binary_is_not_a_pass() {
+    let project = Project::new("", "");
+    project.write(
+        "app/Cargo.toml",
+        r#"[package]
+name="app"
+version="0.1.0"
+edition="2024"
+autolib=false
+[features]
+app=[]
+[[bin]]
+name="app"
+required-features=["app"]
+"#,
+    );
+    project.write(
+        "app/src/main.rs",
+        r#"compile_error!("broken"); fn main() {}"#,
+    );
+    let target = other_systems()[0];
+    assert_eq!(
+        project
+            .offhost(&["--target", target, "--features", "app"])
+            .code,
+        1
+    );
+    let skipped = project.offhost(&["--target", target]);
+    assert_eq!(skipped.code, 2, "{}", skipped.text);
+    assert_eq!(skipped.target(0)["reason_code"], "no_workspace_artifact");
+}
+
+#[test]
+fn replacing_a_build_script_retires_its_assumptions() {
+    let project = Project::new("", "");
+    project.write("app/build.rs", NATIVE_BUILD);
+    let args = ["--target", other_systems()[0]];
+    let first = project.offhost(&args);
+    assert_eq!(first.code, 0, "{}", first.text);
+    assert_eq!(first.target(0)["stand_ins"].as_array().unwrap().len(), 2);
+    project.write("app/build.rs", "fn main() {}");
+    let changed = project.offhost(&args);
+    assert_eq!(changed.code, 0, "{}", changed.text);
+    assert_eq!(changed.target(0)["stand_ins"], serde_json::json!([]));
+    assert_eq!(
+        changed.target(0)["stand_ins_by_package"],
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn library_rejects_directory_and_target_overrides_before_starting_cargo() {
+    let project = Project::new("", "");
+    let mut request =
+        offhost::Request::new(project.path("app"), env!("CARGO_BIN_EXE_cargo-offhost"));
+    for option in [
+        "--target-dir=outside",
+        "--target=x",
+        "--config=build.build-dir='outside'",
+        "--message-format=short",
+    ] {
+        request.cargo_args = vec![option.into()];
+        assert!(offhost::check(&request).is_err(), "{option}");
+    }
+    request.cargo_args.clear();
+    request.targets = vec!["../outside".into()];
+    assert!(offhost::check(&request).is_err());
+    assert!(!project.path("app/target").exists());
+}
+
+#[test]
+fn concurrent_checks_share_only_complete_results() {
+    let project = Project::new("", "");
+    project.write("app/build.rs", NATIVE_BUILD);
+    let args = ["--target", other_systems()[0]];
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| project.offhost(&args));
+        let second = project.offhost(&args);
+        for run in [first.join().unwrap(), second] {
+            assert_eq!(run.code, 0, "{}", run.text);
+            let report = run.target(0);
+            assert_eq!(report["checked"], serde_json::json!(["app lib app"]));
+            assert_eq!(
+                report["stand_ins"],
+                serde_json::json!(["C archiver", "C compiler"])
+            );
+        }
+    });
+}
+
+#[test]
+fn denied_warning_does_not_hide_a_stopped_build() {
+    let project = Project::new("", "");
+    project.write(
+        "app/build.rs",
+        r#"fn main() { let unused = 1; panic!("no headers"); }"#,
+    );
+    let args = ["--target", other_systems()[0], "--deny-warnings"];
+    let run = project.offhost(&args);
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert_eq!(run.target(0)["reason_code"], "build_script_failure");
+    assert_eq!(run.target(0)["diagnostics"][0]["level"], "warning");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_cannot_redirect_the_tool_directory() {
+    let project = Project::new("", "");
+    let target = other_systems()[0];
+    let root = project.path(&format!("app/target/offhost/{target}"));
+    std::fs::create_dir_all(&root).unwrap();
+    project.write("outside/cc", "preserve");
+    std::os::unix::fs::symlink(project.path("outside"), root.join("tools")).unwrap();
+    let run = project.offhost(&["--target", target]);
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert_eq!(
+        std::fs::read_to_string(project.path("outside/cc")).unwrap(),
+        "preserve"
+    );
+}
+
+#[test]
+fn explain_lists_only_active_native_dependencies() {
+    let project = Project::new("native = { path = \"../native\", optional = true }", "");
+    native(&project);
+    let target = other_systems()[0];
+    for _ in 0..2 {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-offhost"))
+            .current_dir(project.path("app"))
+            .env_remove("CARGO_TARGET_DIR")
+            .args([
+                "--target",
+                target,
+                "--explain",
+                "--offline",
+                "--features",
+                "native",
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(run.stdout).unwrap();
+        assert!(
+            run.status.success()
+                && text.contains("checked: app lib app")
+                && text.contains("native used C archiver, C compiler"),
+            "{text}"
+        );
+    }
+    let run = project.offhost(&["--target", target]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(run.target(0)["stand_ins"], serde_json::json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn unexpected_programs_cannot_enter_the_host_search_path() {
+    let project = Project::new("", "");
+    project.write(
+        &format!("app/target/offhost/{WINDOWS}/tools/path/rustc"),
+        "unexpected",
+    );
+    let run = project.offhost(&["--target", WINDOWS]);
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert!(run.text.contains("unexpected program"));
+}
+
+#[cfg(unix)]
+#[test]
+fn host_build_dependencies_keep_their_assembler() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new("", "");
+    project.package("helper", "", "");
+    project.write(
+        "app/Cargo.toml",
+        r#"[package]
+name="app"
+version="0.1.0"
+edition="2024"
+[build-dependencies]
+helper={path="../helper"}
+"#,
+    );
+    project.write("app/build.rs", "fn main() {}");
+    project.write(
+        "helper/build.rs",
+        r#"fn main() {
+        let result = std::process::Command::new("nasm").arg("-v").output().unwrap();
+        assert_eq!(result.stdout,b"host");
+    }"#,
+    );
+    project.write("bin/nasm", "#!/bin/sh\nprintf host\n");
+    std::fs::set_permissions(
+        project.path("bin/nasm"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(project.path("bin")).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-offhost"))
+        .current_dir(project.path("app"))
+        .env_remove("CARGO_TARGET_DIR")
+        .env("PATH", path)
+        .args(["--target", WINDOWS, "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[test]
+fn identical_errors_are_printed_once_with_both_platforms() {
+    let project = Project::new("", "pub const N: u32 = \"x\";");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-offhost"))
+        .current_dir(project.path("app"))
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["--target", LINUX, "--target", WINDOWS, "--offline"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(run.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!("app on {LINUX}, {WINDOWS}")),
+        "{text}"
+    );
+    assert_eq!(text.matches("error[E0308]").count(), 1, "{text}");
+    assert_eq!(text.matches("does not pass").count(), 2, "{text}");
+}
+
+#[test]
+fn parallel_checks_preserve_order_and_do_not_hide_errors() {
+    let project = Project::new("", "#[cfg(windows)] const BAD:u8 = false;");
+    let run = project.offhost(&["--parallel", "2", "--target", WINDOWS, "--target", LINUX]);
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert_eq!(run.target(0)["target"], WINDOWS);
+    assert_eq!(run.target(0)["outcome"], "failed");
+    assert_eq!(run.target(1)["target"], LINUX);
+    assert_eq!(run.target(1)["outcome"], "passed");
+    for bad in ["0", "4", "-1", "no"] {
+        assert_eq!(project.offhost(&["--parallel", bad]).code, 2);
+    }
+    assert_eq!(project.offhost(&["--watch"]).code, 2);
+}
+
+#[test]
+fn clippy_finds_a_lint_that_check_allows() {
+    let project = Project::new(
+        "",
+        "#![deny(clippy::bool_comparison)]\npub fn f(x:bool)->bool { x == true }",
+    );
+    let target = other_systems()[0];
+    assert_eq!(project.offhost(&["--target", target]).code, 0);
+    let run = project.offhost(&["--clippy", "--target", target]);
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert_eq!(
+        run.target(0)["diagnostics"][0]["code"],
+        "clippy::bool_comparison"
+    );
+}
+
+#[test]
+fn watch_recovers_after_an_edit_and_reports_editor_locations() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+    let project = Project::new("", "");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-offhost"))
+        .current_dir(project.path("app"))
+        .env_remove("CARGO_TARGET_DIR")
+        .args([
+            "--offline",
+            "--watch",
+            "--short",
+            "--target",
+            other_systems()[0],
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line.replace('\\', "/")).is_err() {
+                break;
+            }
+        }
+    });
+    let wait = |needle: &str| {
+        let start = std::time::Instant::now();
+        while let Ok(line) =
+            rx.recv_timeout(Duration::from_secs(30).saturating_sub(start.elapsed()))
+        {
+            if line.contains(needle) {
+                return true;
+            }
+            if start.elapsed() >= Duration::from_secs(30) {
+                break;
+            }
+        }
+        false
+    };
+    let initial = wait(": compiles");
+    project.write("app/src/lib.rs", "pub const BAD:u8=false;");
+    let failed = initial && wait("src/lib.rs:1: error:");
+    project.write("app/src/lib.rs", "pub const GOOD:u8=42;");
+    let recovered = failed && wait(": compiles");
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(
+        recovered,
+        "initial={initial} failed={failed} recovered={recovered}"
+    );
 }

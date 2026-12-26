@@ -26,11 +26,15 @@ rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc
 
 ```sh
 cargo offhost                                  # the other two systems
+cargo offhost clippy --deny-warnings           # requires the Clippy component
+cargo offhost --parallel 2                     # two Cargo processes
+cargo offhost --watch --short                  # repeat on edits, one line per location
+cargo offhost --explain                        # show checked targets and tool use by package
 cargo offhost --all-targets --deny-warnings    # tests too, and fail on warnings
 cargo offhost -p my-crate --target aarch64-unknown-linux-gnu --json
 ```
 
-Options offhost does not know go to `cargo check`. `cargo offhost --help` lists the rest.
+Other options go to `cargo check`. Offhost reserves `--target`, `--target-dir`, `--config` and `--message-format` to keep the check isolated. Library callers select targets through `Request.targets`. `cargo offhost --help` lists the rest.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -40,6 +44,14 @@ Options offhost does not know go to `cargo check`. `cargo offhost --help` lists 
 
 "No answer" is never reported as a pass. You get it when a target is not installed, when a build script needs something the stand-ins cannot give, or when a dependency does not compile with them.
 
+## Local feedback
+
+`--parallel` accepts 1 to 3 and defaults to 1. Results keep the requested order. Parallel checks share available CPUs by default. Explicit Cargo job settings can increase resource use.
+
+`--watch` checks immediately and scans the workspace every second for changes in file size or modification time. It skips symlinks, Git metadata, directories named `target` and the configured Cargo target directory. Dependencies outside the workspace are outside its scope. Stop with Ctrl-C. Use a single run for JSON.
+
+The [VS Code task](.vscode/tasks.json) runs the installed command and sends diagnostics to the Problems panel. Choose **Tasks: Run Task** and **offhost: check portability**. Other editors can parse `--short` as `file:line: severity: message [targets]`.
+
 ## What a pass means
 
 The Rust code of the packages you chose compiles for that platform, with the features you chose. It does **not** mean that:
@@ -48,7 +60,11 @@ The Rust code of the packages you chose compiles for that platform, with the fea
 - the program runs, or its tests pass;
 - an installed library has the version your crate needs. OpenSSL is assumed to be 3.0, and `pkg-config` agrees to whatever version is asked for.
 
-The report lists the stand-ins that were used. offhost does not replace CI on the real platform; it finds compile errors before you push.
+Cargo must report at least one workspace artifact other than a build script. Cached artifacts count. If Cargo skips every target because required features are missing, the result is `Unchecked`. With a mix of enabled and skipped targets, use `--explain` to see which targets Cargo reported. Build scripts can select different Rust code when given simulated headers or libraries.
+
+The report lists the stand-ins that were used. Offhost associates tool calls with build scripts through `OUT_DIR`. It reuses evidence when Cargo reports the same build script invocation. This relies on Cargo's timestamp layout. If that layout is unknown, only live calls are listed. An empty list does not prove that native dependencies were verified.
+
+Offhost does not replace CI on the real platform; it finds compile errors before you push.
 
 ## What it stands in for
 
@@ -66,7 +82,7 @@ Crates that generate Rust from the platform's C headers with `bindgen`, or downl
 
 - Like `cargo check`, offhost runs the build scripts and macros of your project and its dependencies. It adds no protection: use a sandbox for code you do not trust.
 - Everything it builds goes into `target/offhost`, apart from your real builds, because the C libraries in it are empty.
-- The stand-ins are set for the checked platform only. Build scripts and macros for your own computer keep using its tools.
+- Most stand-ins use target-specific variables. When checking MSVC from another system, offhost adds `nasm` and `link.exe` to `PATH`. These forward to the original search path for build scripts with matching `HOST` and `TARGET`. Other subprocesses can see the stand-ins. Use trusted build directories and caches.
 
 ## Library
 
@@ -82,8 +98,26 @@ assert_eq!(report.outcome(), Outcome::Passed);
 
 The library needs the path of the installed command, which acts as the stand-ins. `Report` is the same data that `--json` prints, with a `format` number that changes when readers would have to.
 
+JSON format 2 adds `checked`, `stand_ins_by_package` and `reason_code`. The package map groups versions by name. The reason code is null for completed checks. Possible codes are `missing_target`, `toolchain_failure`, `no_workspace_artifact`, `dependency_failure`, `build_script_failure` and `incomplete_build`.
+
+## Dependency compatibility
+
+Open the **compatibility** job summary in [CI](https://github.com/nixnado/offhost/actions/workflows/ci.yml) for the matrix associated with a revision. Each row compares a native Cargo build with offhost checks from both other systems. The [fixture](tests/portability/Cargo.toml) pins the dependencies and uses the same lockfile on all hosts.
+
+| Case | Expected native result on Apple silicon macOS, x86-64 Linux GNU and Windows MSVC |
+| --- | --- |
+| ring 0.17.14 | Build and link |
+| zstd 0.13.6 | Build and link |
+| Both with the broken feature | E0308 on the platform-specific line |
+
+A missing reference, different Rust compiler, failed positive control, unexpected pass, unchecked result or different error location fails the comparison. These small cases exercise specific code paths. They cannot establish compatibility for every use of these crates.
+
 ## Development
 
-`make check` runs formatting, clippy and the offline tests. `make test-real` checks published crates and downloads them.
+Install Clippy, rustfmt, Python 3 and the Linux GNU and Windows MSVC targets for `make check`. It runs formatting, Clippy and offline tests. `make test-real` checks published crates and downloads them.
+
+On a reference host with both foreign Rust targets installed, `make differential` collects one host's results under `target/comparison`. Use the default Cargo output location. With all three JSON files from the same revision, run `python3 tests/portability/compare.py compare`.
+
+`make bench` fetches the locked fixture dependencies and times the debug CLI with both dependencies enabled. Each worker count gets a fresh temporary build directory, one cold run and five warm runs. The warm figure is the median. Downloads are excluded.
 
 Licensed under [Apache-2.0](LICENSE).

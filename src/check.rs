@@ -1,7 +1,7 @@
 //! Runs `cargo check` for each target with the stand-ins in place.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsString,
     fmt, fs, io,
     io::{BufRead, BufReader, Read},
@@ -14,9 +14,9 @@ use std::{
 use serde_json::Value;
 
 use crate::{
+    environment::{reject_link, stand_ins},
     messages::Seen,
-    report::{FORMAT, Outcome, Report, TargetReport},
-    standin::{HEADERS, LOG, TOOLS, Tool},
+    report::{FORMAT, Outcome, Report, TargetReport, UncheckedReason},
 };
 
 /// The platforms checked when none are named, without this computer's own.
@@ -39,6 +39,10 @@ pub struct Request {
     pub cargo_args: Vec<OsString>,
     /// Counts a warning in the project's own code as a failure.
     pub deny_warnings: bool,
+    /// Use cargo clippy for each target.
+    pub clippy: bool,
+    /// Concurrent Cargo processes, between one and three.
+    pub parallel: usize,
 }
 
 impl Request {
@@ -49,6 +53,8 @@ impl Request {
             targets: vec![],
             cargo_args: vec![],
             deny_warnings: false,
+            clippy: false,
+            parallel: 1,
         }
     }
 }
@@ -91,8 +97,34 @@ pub fn default_targets(host: &str) -> Vec<String> {
         .collect()
 }
 
-/// Checks the project for every target, one after the other.
+pub(crate) fn validate(request: &Request) -> Result<(), Error> {
+    if !(1..=3).contains(&request.parallel) {
+        return Err(Error::Rust("--parallel expects 1, 2 or 3".into()));
+    }
+    for target in &request.targets {
+        if !target.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(Error::Rust("--target needs a Rust target triple".into()));
+        }
+    }
+    for arg in &request.cargo_args {
+        let arg = arg.to_string_lossy();
+        let option = arg.split('=').next().unwrap_or_default();
+        if ["--target", "--target-dir", "--message-format", "--config"].contains(&option) {
+            return Err(Error::Rust(format!(
+                "{option} conflicts with offhost's build settings"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks targets in bounded batches, preserving the requested order.
 pub fn check(request: &Request) -> Result<Report, Error> {
+    validate(request)?;
     let host = host_triple(&request.project)?;
     let workspace = workspace(request)?;
     let targets = if request.targets.is_empty() {
@@ -100,23 +132,42 @@ pub fn check(request: &Request) -> Result<Report, Error> {
     } else {
         request.targets.clone()
     };
-    let targets = targets
-        .iter()
-        .map(|target| check_one(request, &workspace, &host, target))
-        .collect::<Result<_, _>>()?;
+    let run = |target: &String| check_one(request, &workspace, &host, target);
+    let mut reports = Vec::with_capacity(targets.len());
+    for batch in targets.chunks(request.parallel) {
+        if let [single] = batch {
+            reports.push(run(single)?);
+        } else {
+            thread::scope(|scope| -> Result<(), Error> {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|target| scope.spawn(|| run(target)))
+                    .collect();
+                for handle in handles {
+                    reports.push(
+                        handle
+                            .join()
+                            .map_err(|_| Error::Rust("target worker stopped".into()))??,
+                    );
+                }
+                Ok(())
+            })?;
+        }
+    }
     Ok(Report {
         format: FORMAT,
-        targets,
+        targets: reports,
     })
 }
 
-struct Workspace {
+pub(crate) struct Workspace {
+    pub(crate) root: PathBuf,
     members: BTreeSet<String>,
     /// offhost's own folder. Nothing here may be used by a real build.
-    folder: PathBuf,
+    pub(crate) folder: PathBuf,
 }
 
-fn workspace(request: &Request) -> Result<Workspace, Error> {
+pub(crate) fn workspace(request: &Request) -> Result<Workspace, Error> {
     let mut args = vec!["metadata", "--no-deps", "--format-version", "1"];
     let manifest = manifest_path(&request.cargo_args);
     if let Some(path) = &manifest {
@@ -135,6 +186,10 @@ fn workspace(request: &Request) -> Result<Workspace, Error> {
         .as_str()
         .ok_or_else(|| Error::Rust("cargo metadata named no target folder".into()))?;
     Ok(Workspace {
+        root: value["workspace_root"]
+            .as_str()
+            .ok_or_else(|| Error::Rust("missing workspace root".into()))?
+            .into(),
         members,
         folder: Path::new(folder).join("offhost"),
     })
@@ -180,26 +235,58 @@ fn check_one(
     target: &str,
 ) -> Result<TargetReport, Error> {
     let started = Instant::now();
-    let report = |outcome, reason, diagnostics, stand_ins| TargetReport {
+    let mut report = TargetReport {
         target: target.to_owned(),
-        outcome,
-        reason,
-        diagnostics,
-        stand_ins,
-        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        outcome: Outcome::Unchecked,
+        reason: None,
+        reason_code: None,
+        checked: vec![],
+        diagnostics: vec![],
+        stand_ins: vec![],
+        stand_ins_by_package: Default::default(),
+        elapsed_ms: 0,
     };
-    if !installed(&request.project, target) {
-        let reason = format!(
-            "the standard library for this target is not installed; run `rustup target add {target}`"
-        );
-        return Ok(report(Outcome::Unchecked, Some(reason), vec![], vec![]));
+    match ask(
+        "rustc",
+        &request.project,
+        &["--print", "target-libdir", "--target", target],
+    ) {
+        Ok(folder) if Path::new(folder.trim()).is_dir() => {}
+        Ok(_) => {
+            report.reason_code = Some(UncheckedReason::MissingTarget);
+            report.reason = Some(format!(
+                "the standard library for this target is not installed; run `rustup target add {target}`"
+            ));
+            return Ok(report);
+        }
+        Err(error) => {
+            report.reason_code = Some(UncheckedReason::ToolchainFailure);
+            report.reason = Some(error.to_string());
+            return Ok(report);
+        }
     }
     let folder = workspace.folder.join(target);
-    fs::create_dir_all(&folder).map_err(|error| Error::Io(folder.clone(), error))?;
+    let failed = |error| Error::Io(folder.clone(), error);
+    reject_link(&workspace.folder)?;
+    reject_link(&folder)?;
+    fs::create_dir_all(&folder).map_err(failed)?;
+    reject_link(&folder.join(".offhost.lock"))?;
+    // Cargo's lock does not cover tool installation or collection of build evidence.
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(folder.join(".offhost.lock"))
+        .map_err(failed)?;
+    lock.lock().map_err(failed)?;
     let log = folder.join("stand-ins.log");
+    reject_link(&log)?;
+    if log.exists() {
+        fs::remove_file(&log).map_err(failed)?;
+    }
     let mut command = Command::new(rust_tool("cargo"));
     command
-        .arg("check")
+        .arg(if request.clippy { "clippy" } else { "check" })
         .args(["--message-format", "json", "--target", target])
         .args(&request.cargo_args)
         .current_dir(&request.project)
@@ -209,16 +296,32 @@ fn check_one(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if request.parallel > 1 && std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        let cpus = thread::available_parallelism().map_or(1, usize::from);
+        command.env(
+            "CARGO_BUILD_JOBS",
+            (cpus / request.parallel).max(1).to_string(),
+        );
+    }
     if target != host {
-        command.envs(stand_ins(&request.program, workspace, target, &log)?);
+        command.envs(stand_ins(&request.program, &folder, target, &log)?);
     }
     let start = |error| Error::Rust(format!("cargo did not start: {error}"));
     let mut child = command.spawn().map_err(start)?;
     let errors = child.stderr.take().map(|mut stream| {
         thread::spawn(move || {
+            // Keep draining the pipe after reaching the diagnostic budget.
             let mut bytes = Vec::new();
-            // A read that fails leaves a shorter explanation, never a different outcome.
-            let _ = stream.read_to_end(&mut bytes);
+            let mut chunk = [0; 8192];
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() > 128 * 1024 {
+                    bytes.drain(..64 * 1024);
+                }
+            }
             String::from_utf8_lossy(&bytes).into_owned()
         })
     });
@@ -235,132 +338,15 @@ fn check_one(
     let stderr = errors
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default();
-    let (outcome, reason) = seen.judge(succeeded, request.deny_warnings, &stderr);
-    Ok(report(outcome, reason, seen.own, used(&log)))
-}
-
-fn installed(project: &Path, target: &str) -> bool {
-    ask(
-        "rustc",
-        project,
-        &["--print", "target-libdir", "--target", target],
-    )
-    .is_ok_and(|folder| Path::new(folder.trim()).is_dir())
-}
-
-fn used(log: &Path) -> Vec<String> {
-    let text = fs::read_to_string(log).unwrap_or_default();
-    let lines: BTreeSet<_> = text.lines().map(str::to_owned).collect();
-    lines.into_iter().collect()
-}
-
-/// Sets up the stand-ins and gives the variables that point build scripts for `target` at them.
-/// Every variable names the target, so build scripts and macros for this computer keep its tools.
-fn stand_ins(
-    program: &Path,
-    workspace: &Workspace,
-    target: &str,
-    log: &Path,
-) -> Result<BTreeMap<OsString, OsString>, Error> {
-    let tools = workspace.folder.join("tools");
-    let path = tools.join("path");
-    let headers = tools.join("openssl/include");
-    let libraries = tools.join("openssl/lib");
-    let suffix = std::env::consts::EXE_SUFFIX;
-    let place = |file: PathBuf| place(program, &file).map(|()| file);
-
-    let mut env = BTreeMap::new();
-    let mut set = |name: String, value: OsString| {
-        env.insert(OsString::from(name), value);
-    };
-    let under = target.replace(['-', '.'], "_");
-    let upper = under.to_uppercase();
-    for (tool, name) in TOOLS {
-        let variables: &[&str] = match tool {
-            Tool::Compiler => &["CC", "CXX"],
-            Tool::Archiver => &["AR", "RANLIB"],
-            Tool::Resources => &["RC"],
-            Tool::Cmake => &["CMAKE"],
-            Tool::PkgConfig => &["PKG_CONFIG"],
-            // Found on PATH, below.
-            Tool::Assembler | Tool::Linker => continue,
-        };
-        let file = place(tools.join(format!("{name}{suffix}")))?.into_os_string();
-        for variable in variables {
-            set(format!("{variable}_{under}"), file.clone());
-        }
+    (report.outcome, report.reason) = seen.judge(succeeded, request.deny_warnings, &stderr);
+    report.reason_code = seen.reason_code;
+    report.checked = seen.checked.into_iter().collect();
+    report.diagnostics = seen.own;
+    if target != host {
+        crate::evidence::collect(&log, &seen.scripts, &mut report).map_err(failed)?;
     }
-    set(format!("PKG_CONFIG_ALLOW_CROSS_{under}"), "1".into());
-    // Without a choice, CMake's helper looks for Visual Studio.
-    set(format!("CMAKE_GENERATOR_{under}"), "Ninja".into());
-    // Build scripts for this target look for these on PATH: the assembler by itself, and the
-    // linker when they run rustc for a Windows program. No build for this computer uses either.
-    if target.ends_with("-msvc") && !cfg!(windows) {
-        place(path.join("link.exe"))?;
-        place(path.join("nasm"))?;
-        let rest = std::env::var_os("PATH").unwrap_or_default();
-        let all = std::iter::once(path).chain(std::env::split_paths(&rest));
-        let all = std::env::join_paths(all)
-            .map_err(|_| Error::Rust("the build folder's path cannot be put on PATH".into()))?;
-        set("PATH".into(), all);
-    }
-    openssl(&headers, &libraries)?;
-    set(format!("{upper}_OPENSSL_NO_VENDOR"), "1".into());
-    set(
-        format!("{upper}_OPENSSL_INCLUDE_DIR"),
-        headers.clone().into(),
-    );
-    set(format!("{upper}_OPENSSL_LIB_DIR"), libraries.into());
-    set(HEADERS.into(), headers.into());
-    set(LOG.into(), log.into());
-    Ok(env)
-}
-
-/// Makes `file` run `program`.
-fn place(program: &Path, file: &Path) -> Result<(), Error> {
-    let failed = |error| Error::Io(file.to_owned(), error);
-    if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder).map_err(failed)?;
-    }
-    match fs::remove_file(file) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
-        _ => {}
-    }
-    #[cfg(unix)]
-    let placed = std::os::unix::fs::symlink(program, file);
-    #[cfg(not(unix))]
-    let placed = fs::copy(program, file).map(|_| ());
-    placed.map_err(failed)
-}
-
-/// Headers and libraries that say OpenSSL 3.0 is installed. Its Rust bindings only read the
-/// version and which features are switched off.
-fn openssl(headers: &Path, libraries: &Path) -> Result<(), Error> {
-    let folder = headers.join("openssl");
-    let version = "#define OPENSSL_VERSION_MAJOR 3\n#define OPENSSL_VERSION_MINOR 0\n\
-                   #define OPENSSL_VERSION_PATCH 0\n#define OPENSSL_VERSION_NUMBER 0x30000000L\n\
-                   #define OPENSSL_VERSION_STR \"3.0.0\"\n#define OPENSSL_FULL_VERSION_STR \"3.0.0\"\n";
-    let mut files = vec![
-        (folder.join("opensslv.h"), version),
-        (
-            folder.join("opensslconf.h"),
-            "#define OPENSSL_CONFIGURED_API 30000\n",
-        ),
-    ];
-    for name in ["libssl.a", "libcrypto.a", "libssl.lib", "libcrypto.lib"] {
-        files.push((libraries.join(name), "!<arch>\n"));
-    }
-    for folder in [folder.as_path(), libraries] {
-        fs::create_dir_all(folder).map_err(|error| Error::Io(folder.to_owned(), error))?;
-    }
-    for (file, content) in files {
-        // A new time on an unchanged file would make cargo run build scripts again.
-        if fs::read(&file).is_ok_and(|now| now == content.as_bytes()) {
-            continue;
-        }
-        fs::write(&file, content).map_err(|error| Error::Io(file, error))?;
-    }
-    Ok(())
+    report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(report)
 }
 
 #[cfg(test)]

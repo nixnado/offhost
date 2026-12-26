@@ -1,0 +1,23 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "offhost: check portability",
+      "type": "process",
+      "command": "cargo",
+      "args": ["offhost", "--short", "--all-targets", "--locked"],
+      "group": "build",
+      "problemMatcher": {
+        "owner": "offhost",
+        "fileLocation": ["relative", "${workspaceFolder}"],
+        "pattern": {
+          "regexp": "^(.+):(\\d+): (error|warning): (.*)$",
+          "file": 1,
+          "line": 2,
+          "severity": 3,
+          "message": 4
+        }
+      }
+    }
+  ]
+}

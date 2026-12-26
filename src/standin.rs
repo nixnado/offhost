@@ -20,6 +20,7 @@ pub const HEADERS: &str = "OFFHOST_HEADERS";
 /// The C compiler of this computer, used only to expand macros. The default is `cc`.
 pub const HOST_CC: &str = "OFFHOST_HOST_CC";
 
+pub(crate) const HOST_PATH: &str = "OFFHOST_HOST_PATH";
 pub(crate) const OPENSSL: &str = "openssl 3.0";
 const EMPTY_ARCHIVE: &[u8] = b"!<arch>\n";
 
@@ -67,6 +68,25 @@ impl Tool {
     }
 
     fn act(self, args: &[OsString]) -> io::Result<i32> {
+        // Host build dependencies inherit the same PATH as target scripts.
+        if matches!(self, Self::Assembler | Self::Linker)
+            && let Some(path) = std::env::var_os(HOST_PATH)
+            && let Some(host) = std::env::var_os("HOST")
+            && std::env::var_os("TARGET").as_ref() == Some(&host)
+        {
+            let name = if self == Self::Assembler {
+                "nasm"
+            } else {
+                "link.exe"
+            };
+            return Ok(Command::new(name)
+                .args(args)
+                .env("PATH", path)
+                .env_remove(HOST_PATH)
+                .status()?
+                .code()
+                .unwrap_or(1));
+        }
         match self {
             Self::Compiler => return compile(args),
             Self::PkgConfig => return pkg_config(args),
@@ -115,14 +135,15 @@ fn write(path: &Path, content: &[u8]) -> io::Result<()> {
     fs::write(path, content)
 }
 
-/// Adds a line to the log. The file is kept with the build folder, because a build script that
-/// already ran does not run again.
+// One append per call. The parent groups events once Cargo has finished.
 fn note(what: &str) -> io::Result<()> {
     let Some(log) = std::env::var_os(LOG) else {
         return Ok(());
     };
     let mut log = fs::OpenOptions::new().create(true).append(true).open(log)?;
-    log.write_all(format!("{what}\n").as_bytes())
+    let mut line = serde_json::to_vec(&(std::env::var("OUT_DIR").ok(), what))?;
+    line.push(b'\n');
+    log.write_all(&line)
 }
 
 fn compile(args: &[OsString]) -> io::Result<i32> {

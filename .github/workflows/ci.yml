@@ -21,12 +21,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - run: cargo run --locked -- --all-targets --locked --explain
+      - run: cargo build --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -B tests/portability/test_compare.py
+      - run: python -B tests/portability/compare.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comparison-${{ matrix.os }}
+          path: target/comparison/*.json
+          if-no-files-found: error
       - run: cargo test --locked --test cli -- --ignored
+
+  compatibility:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comparison-*
+          path: target/comparison
+          merge-multiple: true
+      - run: python3 tests/portability/compare.py compare >> "$GITHUB_STEP_SUMMARY"
 
   msrv:
     runs-on: ubuntu-latest

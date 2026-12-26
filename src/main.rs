@@ -1,6 +1,6 @@
 //! The `cargo offhost` command, which also acts as the stand-in tools under their own names.
 
-use std::{ffi::OsString, process::ExitCode};
+use std::{collections::HashMap, ffi::OsString, process::ExitCode};
 
 use offhost::{Outcome, Report, Request, TargetReport, check, standin::Tool};
 
@@ -12,7 +12,12 @@ Usage: cargo offhost [options] [cargo check options]
 Options:
   --target <triple>   Check this platform. Repeat for more. Default: x86-64 Linux, x86-64
                       Windows and Apple silicon macOS, without this computer's system
+  --parallel <n>      Check up to 1, 2 or 3 targets at once (default 1)
+  --watch             Repeat after workspace edits until interrupted
+  --short             Print file:line diagnostics for editors
+  --clippy            Run cargo clippy instead of cargo check
   --deny-warnings     Count warnings in the project's own code as failures
+  --explain           List workspace targets checked and assumptions
   --json              Print the report as JSON
   -h, --help          Print this help
   -V, --version       Print the version
@@ -47,9 +52,13 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut request = Request::new(project, program);
     let mut json = false;
+    let mut watch = false;
+    let mut short = false;
+    let mut explain = false;
     let mut args = args.into_iter().peekable();
     // Cargo repeats the subcommand's name.
     args.next_if(|argument| argument == "offhost");
+    request.clippy = args.next_if(|a| a == "clippy").is_some();
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("-h" | "--help") => {
@@ -60,6 +69,16 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
                 println!("offhost {}", env!("CARGO_PKG_VERSION"));
                 return Ok(0);
             }
+            Some("--watch") => watch = true,
+            Some("--short") => short = true,
+            Some("--clippy") => request.clippy = true,
+            Some("--parallel") => {
+                request.parallel = args
+                    .next()
+                    .and_then(|n| n.to_str()?.parse().ok())
+                    .ok_or("--parallel expects 1, 2 or 3")?
+            }
+            Some("--explain") => explain = true,
             Some("--json") => json = true,
             Some("--deny-warnings") => request.deny_warnings = true,
             Some("--target") => {
@@ -71,20 +90,26 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
                     .targets
                     .push(triple(text["--target=".len()..].as_ref())?);
             }
-            Some(text)
-                if text.starts_with("--message-format") || text.starts_with("--target-dir") =>
-            {
-                return Err(format!("{text} is set by offhost and cannot be changed"));
-            }
             _ => request.cargo_args.push(argument),
         }
+    }
+    if json && (watch || short) {
+        return Err("--json cannot be combined with --watch or --short".into());
+    }
+    if watch {
+        return offhost::watch(&request, |result| match result {
+            Ok(report) => print(&report, explain, short),
+            Err(error) => eprintln!("error: {error}"),
+        })
+        .map(|()| 0)
+        .map_err(|e| e.to_string());
     }
     let report = check(&request).map_err(|error| error.to_string())?;
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
         println!("{text}");
     } else {
-        print(&report);
+        print(&report, explain, short);
     }
     Ok(match report.outcome() {
         Outcome::Passed => 0,
@@ -101,13 +126,48 @@ fn triple(value: &std::ffi::OsStr) -> Result<String, String> {
         .ok_or_else(|| "--target needs a triple such as x86_64-pc-windows-msvc".to_owned())
 }
 
-fn print(report: &Report) {
+fn print(report: &Report, explain: bool, short: bool) {
+    // Preserve Cargo's order and show identical diagnostics once across platforms.
+    let mut affected = HashMap::new();
     for target in &report.targets {
         for found in &target.diagnostics {
-            println!("{}", found.rendered.trim_end());
-            println!();
+            affected
+                .entry(found)
+                .or_insert_with(Vec::new)
+                .push(target.target.as_str());
         }
+    }
+    for target in &report.targets {
+        for found in &target.diagnostics {
+            if let Some(platforms) = affected.remove(found) {
+                if short && let (Some(file), Some(line)) = (&found.file, found.line) {
+                    println!(
+                        "{file}:{line}: {}: {} [{}]",
+                        found.level,
+                        found.message.replace(['\n', '\r'], " "),
+                        platforms.join(", ")
+                    );
+                    continue;
+                }
+                if report.targets.len() > 1 {
+                    println!("{} on {}", found.package, platforms.join(", "));
+                }
+                println!("{}", found.rendered.trim_end());
+                println!();
+            }
+        }
+    }
+    for target in &report.targets {
         println!("{}", summary(target));
+        if explain {
+            for item in &target.checked {
+                println!("  checked: {item}");
+            }
+            for (package, tools) in &target.stand_ins_by_package {
+                println!("  {package} used {}", tools.join(", "));
+            }
+            println!("  native compilation, linking and execution are unverified");
+        }
         if !target.stand_ins.is_empty() {
             println!("  stand-ins: {}", target.stand_ins.join(", "));
         }

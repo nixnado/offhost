@@ -3,12 +3,24 @@
 use serde::{Deserialize, Serialize};
 
 /// The version of the JSON form of [`Report`]. It changes when a reader would have to.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub format: u32,
     pub targets: Vec<TargetReport>,
+}
+
+/// Machine-readable reason for an incomplete check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UncheckedReason {
+    MissingTarget,
+    ToolchainFailure,
+    NoWorkspaceArtifact,
+    DependencyFailure,
+    BuildScriptFailure,
+    IncompleteBuild,
 }
 
 /// The answer for one platform.
@@ -29,10 +41,15 @@ pub struct TargetReport {
     pub outcome: Outcome,
     /// Why there is no answer. Set only when the outcome is [`Outcome::Unchecked`].
     pub reason: Option<String>,
+    pub reason_code: Option<UncheckedReason>,
+    /// Workspace targets reported by Cargo, including fresh artifacts.
+    pub checked: Vec<String>,
     /// Errors and warnings in the project's own packages.
     pub diagnostics: Vec<Diagnostic>,
     /// The stand-ins build scripts used, so a reader can see what was assumed.
     pub stand_ins: Vec<String>,
+    /// Stand-ins attributed to completed build scripts by Cargo package name.
+    pub stand_ins_by_package: std::collections::BTreeMap<String, Vec<String>>,
     pub elapsed_ms: u64,
 }
 
@@ -53,7 +70,7 @@ impl TargetReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Diagnostic {
     /// `error` or `warning`.
     pub level: String,
@@ -90,8 +107,11 @@ mod tests {
             target: "t".into(),
             outcome,
             reason: None,
+            reason_code: None,
+            checked: vec![],
             diagnostics: vec![],
             stand_ins: vec![],
+            stand_ins_by_package: Default::default(),
             elapsed_ms: 0,
         }
     }

@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help build test test-real fmt lint check install clean
+.PHONY: help build test test-real fmt lint check install clean differential bench
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-10s %s\n", $$1, $$2}'
@@ -22,6 +22,16 @@ lint: ## Check formatting and run clippy with warnings denied
 	cargo clippy --all-targets --locked -- -D warnings
 
 check: lint test ## Run every local check
+	python3 -B tests/portability/test_compare.py
+
+differential: ## Collect native and cross results for this host
+	cargo build --locked
+	python3 -B tests/portability/compare.py
+
+bench: ## Time cold and warm checks with one and two workers
+	cargo build --locked
+	cargo fetch --locked --manifest-path tests/portability/Cargo.toml
+	python3 -B tests/portability/bench.py
 
 install: ## Install the command into ~/.cargo/bin
 	cargo install --path . --locked

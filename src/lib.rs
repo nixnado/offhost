@@ -14,7 +14,11 @@
 //! dependencies. Run it in a sandbox if you do not trust them.
 
 mod check;
+mod environment;
+mod evidence;
 mod messages;
+mod watch;
+pub use watch::watch;
 pub mod report;
 pub mod standin;
 
@@ -24,4 +28,4 @@ pub mod standin;
 struct Readme;
 
 pub use check::{DEFAULT_TARGETS, Error, Request, check, default_targets, host_triple};
-pub use report::{Diagnostic, Outcome, Report, TargetReport};
+pub use report::{Diagnostic, Outcome, Report, TargetReport, UncheckedReason};

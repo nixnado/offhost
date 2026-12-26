@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "portability"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+broken = []
+
+[dependencies]
+ring = { version = "=0.17.14", optional = true }
+zstd = { version = "=0.13.6", optional = true }
