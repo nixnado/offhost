@@ -1,0 +1,373 @@
+//! Stand-ins for the C tools of another platform.
+//!
+//! The command answers under these names when a build script calls them. Each accepts any
+//! arguments, writes the output file it was asked for with nothing useful in it, and succeeds.
+//! That is enough for type-checking, which never reads the files, and useless for a real build,
+//! which is why offhost keeps its own build folder.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+/// Names the file stand-ins note their use in.
+pub const LOG: &str = "OFFHOST_LOG";
+/// Tells a stand-in where the assumed headers are.
+pub const HEADERS: &str = "OFFHOST_HEADERS";
+/// The C compiler of this computer, used only to expand macros. The default is `cc`.
+pub const HOST_CC: &str = "OFFHOST_HOST_CC";
+
+pub(crate) const OPENSSL: &str = "openssl 3.0";
+const EMPTY_ARCHIVE: &[u8] = b"!<arch>\n";
+
+/// A stand-in the command can act as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Compiler,
+    Archiver,
+    Assembler,
+    Linker,
+    Resources,
+    Cmake,
+    PkgConfig,
+}
+
+pub(crate) const TOOLS: [(Tool, &str); 7] = [
+    (Tool::Compiler, "cc"),
+    (Tool::Archiver, "ar"),
+    (Tool::Assembler, "nasm"),
+    (Tool::Linker, "link"),
+    (Tool::Resources, "rc"),
+    (Tool::Cmake, "cmake"),
+    (Tool::PkgConfig, "pkg-config"),
+];
+
+impl Tool {
+    /// The stand-in a program name asks for, or none for the command's own name.
+    pub fn named(program: &OsStr) -> Option<Self> {
+        let stem = Path::new(program).file_stem()?.to_str()?;
+        TOOLS
+            .iter()
+            .find(|(_, name)| *name == stem)
+            .map(|(tool, _)| *tool)
+    }
+
+    /// Acts as the tool and gives its exit code.
+    pub fn run(self, args: &[OsString]) -> i32 {
+        match self.act(args) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("offhost stand-in: {error}");
+                1
+            }
+        }
+    }
+
+    fn act(self, args: &[OsString]) -> io::Result<i32> {
+        match self {
+            Self::Compiler => return compile(args),
+            Self::PkgConfig => return pkg_config(args),
+            Self::Cmake if has(args, "--version") => println!("cmake version 3.30.0"),
+            Self::Cmake => note("cmake")?,
+            Self::Archiver => {
+                note("C archiver")?;
+                if let Some(path) = archive(args) {
+                    write(&path, EMPTY_ARCHIVE)?;
+                }
+            }
+            Self::Linker => {
+                note("linker")?;
+                for path in linked(args)? {
+                    write(&path, b"")?;
+                }
+            }
+            Self::Assembler if has(args, "-v") || has(args, "-version") => {
+                println!("NASM version 2.16.03");
+            }
+            Self::Assembler => {
+                note("assembler")?;
+                if let Some(path) = output(args) {
+                    write(&path, b"")?;
+                }
+            }
+            Self::Resources => {
+                note("resource compiler")?;
+                if let Some(path) = output(args) {
+                    write(&path, b"")?;
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn has(args: &[OsString], wanted: &str) -> bool {
+    args.iter().any(|argument| argument == wanted)
+}
+
+fn write(path: &Path, content: &[u8]) -> io::Result<()> {
+    if path.as_os_str() == "-" || path == Path::new("/dev/null") || path == Path::new("NUL") {
+        return Ok(());
+    }
+    fs::write(path, content)
+}
+
+/// Adds a line to the log. The file is kept with the build folder, because a build script that
+/// already ran does not run again.
+fn note(what: &str) -> io::Result<()> {
+    let Some(log) = std::env::var_os(LOG) else {
+        return Ok(());
+    };
+    let mut log = fs::OpenOptions::new().create(true).append(true).open(log)?;
+    log.write_all(format!("{what}\n").as_bytes())
+}
+
+fn compile(args: &[OsString]) -> io::Result<i32> {
+    if has(args, "-E") || has(args, "/E") || has(args, "-EP") {
+        return preprocess(args);
+    }
+    if has(args, "--version") || has(args, "-v") {
+        println!("clang version 19.0.0 (offhost stand-in)");
+        return Ok(0);
+    }
+    note("C compiler")?;
+    if let Some(path) = output(args) {
+        write(&path, b"")?;
+    } else if has(args, "-c") {
+        for source in args.iter().map(Path::new).filter(|path| is_source(path)) {
+            if let Some(stem) = source.file_stem() {
+                write(&PathBuf::from(stem).with_extension("o"), b"")?;
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn is_source(path: &Path) -> bool {
+    let known = ["c", "cc", "cpp", "cxx", "m", "mm", "s", "S", "asm"];
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| known.contains(&extension))
+}
+
+/// `-o path`, `-opath`, `/Fopath`, `/fo path` and their dash forms.
+fn output(args: &[OsString]) -> Option<PathBuf> {
+    let mut args = args.iter();
+    while let Some(argument) = args.next() {
+        let Some(text) = argument.to_str() else {
+            continue;
+        };
+        if matches!(text, "-o" | "/fo" | "-fo" | "/FO" | "/Fo" | "-Fo") {
+            return args.next().map(PathBuf::from);
+        }
+        for prefix in ["/Fo", "-Fo", "/fo", "-fo"] {
+            // `-fomit-frame-pointer` and `-force_load` are not outputs: a path is.
+            if let Some(path) = text.strip_prefix(prefix)
+                && (prefix.contains('F') || Path::new(path).extension().is_some())
+            {
+                return Some(PathBuf::from(path.trim_start_matches(':')));
+            }
+        }
+        if let Some(path) = text.strip_prefix("-o") {
+            let is_path = path.contains(['/', '\\', '.']);
+            if is_path {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
+fn archive(args: &[OsString]) -> Option<PathBuf> {
+    args.iter().find_map(|argument| {
+        let text = argument.to_str()?;
+        let path = ["-out:", "/out:", "-OUT:", "/OUT:"]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix))
+            .unwrap_or(text);
+        let known = Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension == "a" || extension == "lib");
+        known.then(|| PathBuf::from(path))
+    })
+}
+
+/// The files a Windows linker call names with `/OUT:`, also inside a response file, which rustc
+/// writes as UTF-16.
+fn linked(args: &[OsString]) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for argument in args.iter().filter_map(|argument| argument.to_str()) {
+        if let Some(file) = argument.strip_prefix('@') {
+            let text = response(&fs::read(file)?);
+            found.extend(text.lines().filter_map(out_path));
+        } else {
+            found.extend(out_path(argument));
+        }
+    }
+    Ok(found)
+}
+
+fn out_path(argument: &str) -> Option<PathBuf> {
+    let argument = argument.trim().trim_matches('"');
+    let (flag, path) = argument.split_at_checked(5)?;
+    flag.eq_ignore_ascii_case("/OUT:")
+        .then(|| PathBuf::from(path.replace("\\\\", "\\")))
+}
+
+fn response(bytes: &[u8]) -> String {
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Expands macros with this computer's compiler, leaving out what is about the other platform.
+/// Build scripts use this to learn the compiler's family and a library's version. Without a
+/// compiler here, the answer is only the family.
+fn preprocess(args: &[OsString]) -> io::Result<i32> {
+    if let Some(headers) = std::env::var_os(HEADERS)
+        && args.iter().any(|argument| {
+            argument
+                .to_string_lossy()
+                .contains(headers.to_string_lossy().as_ref())
+        })
+    {
+        note(OPENSSL)?;
+    }
+    let host = std::env::var_os(HOST_CC).unwrap_or_else(|| "cc".into());
+    let expanded = Command::new(host)
+        .arg("-E")
+        .args(portable(args))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match expanded {
+        Ok(result) if result.status.success() => io::stdout().write_all(&result.stdout)?,
+        _ => println!("clang"),
+    }
+    Ok(0)
+}
+
+/// Include folders, definitions and source files.
+fn portable(args: &[OsString]) -> Vec<OsString> {
+    let mut kept = Vec::new();
+    let mut args = args.iter();
+    while let Some(argument) = args.next() {
+        let text = argument.to_string_lossy();
+        if matches!(text.as_ref(), "-I" | "-D" | "-U" | "-isystem" | "-include") {
+            kept.push(argument.clone());
+            kept.extend(args.next().cloned());
+        } else if ["-I", "-D", "-U"].iter().any(|flag| text.starts_with(flag))
+            || is_source(Path::new(argument))
+        {
+            kept.push(argument.clone());
+        }
+    }
+    kept
+}
+
+/// Says that every library exists, in the lowest version asked for, with nothing to link.
+fn pkg_config(args: &[OsString]) -> io::Result<i32> {
+    let args: Vec<_> = args
+        .iter()
+        .map(|argument| argument.to_string_lossy())
+        .collect();
+    if args.iter().any(|argument| argument == "--version") {
+        println!("2.3.0");
+        return Ok(0);
+    }
+    let words: Vec<&str> = args
+        .iter()
+        .filter(|argument| !argument.starts_with("--"))
+        .flat_map(|argument| argument.split_whitespace())
+        .collect();
+    let mut lowest = None;
+    for (at, word) in words.iter().enumerate() {
+        if matches!(*word, ">=" | "=" | ">") {
+            lowest = words.get(at + 1).copied();
+        }
+    }
+    if let Some(library) = words.first() {
+        note(&format!("pkg-config {library}"))?;
+    }
+    if args.iter().any(|argument| argument == "--modversion") {
+        println!("{}", lowest.unwrap_or("99.0.0"));
+    } else {
+        println!();
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &[&str]) -> Vec<OsString> {
+        text.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn only_tool_names_ask_for_a_stand_in() {
+        assert_eq!(Tool::named("/x/cc".as_ref()), Some(Tool::Compiler));
+        assert_eq!(Tool::named("link.exe".as_ref()), Some(Tool::Linker));
+        assert_eq!(Tool::named("/x/cargo-offhost".as_ref()), None);
+        assert_eq!(Tool::named("".as_ref()), None);
+    }
+
+    #[test]
+    fn output_is_found_in_every_form_and_flags_are_not_mistaken_for_it() {
+        let found = |list: &[&str]| output(&args(list)).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(found(&["-c", "a.c", "-o", "a.o"]).as_deref(), Some("a.o"));
+        assert_eq!(found(&["-o/x/a.o"]).as_deref(), Some("/x/a.o"));
+        assert_eq!(found(&["-Foa.obj", "a.c"]).as_deref(), Some("a.obj"));
+        assert_eq!(found(&["/fo", "a.res"]).as_deref(), Some("a.res"));
+        assert_eq!(found(&["-fomit-frame-pointer", "a.c"]), None);
+        assert_eq!(found(&["-force", "-c", "a.c"]), None);
+    }
+
+    #[test]
+    fn archives_and_linked_files_are_found() {
+        let found = archive(&args(&["cq", "libx.a", "a.o"])).unwrap();
+        assert_eq!(found, Path::new("libx.a"));
+        let found = archive(&args(&["-nologo", "-out:x.lib", "a.o"])).unwrap();
+        assert_eq!(found, Path::new("x.lib"));
+        assert_eq!(archive(&args(&["s"])), None);
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("args");
+        let text = "\u{feff}\"/NOLOGO\"\r\n\"/OUT:C:\\\\t\\\\a.exe\"\r\n";
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fs::write(&file, bytes).unwrap();
+        let listed = linked(&args(&[&format!("@{}", file.display()), "/out:b.dll"])).unwrap();
+        assert_eq!(
+            listed,
+            [PathBuf::from("C:\\t\\a.exe"), PathBuf::from("b.dll")]
+        );
+    }
+
+    #[test]
+    fn preprocessing_drops_the_other_platform() {
+        let kept = portable(&args(&[
+            "--target=x86_64-pc-windows-msvc",
+            "-m64",
+            "-I",
+            "inc",
+            "-Iother",
+            "-DX=1",
+            "-E",
+            "a.c",
+        ]));
+        assert_eq!(kept, args(&["-I", "inc", "-Iother", "-DX=1", "a.c"]));
+    }
+}
