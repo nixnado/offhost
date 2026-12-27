@@ -20,6 +20,10 @@ The offhost workspace passed this six-target Rust check from Windows. This is se
 
 ## Pinned comparison
 
+The fixture now pins ring 0.17.14 and zstd 0.14.6. With Rust 1.101.0, [CI](https://github.com/nixnado/offhost/actions/runs/52121286841) built both natively on x86-64 Linux GNU, x86-64 Windows MSVC and Apple silicon macOS. The checks from the other two hosts agreed with each native result, and the `broken` feature gave E0308 on the same line from every host.
+
+The tables below are earlier snapshots, taken by hand with zstd 0.13.6.
+
 | Fixture | Windows x64 native build | Linux x64 GNU from Windows | Apple silicon macOS from Windows |
 | --- | --- | --- | --- |
 | ring 0.17.14 | Built and linked | Passed | Passed |

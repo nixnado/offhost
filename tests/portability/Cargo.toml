@@ -11,4 +11,4 @@ broken = []
 
 [dependencies]
 ring = { version = "=0.17.14", optional = true }
-zstd = { version = "=0.13.6", optional = true }
+zstd = { version = "=0.14.6", optional = true }
