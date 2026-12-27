@@ -677,3 +677,52 @@ fn watch_recovers_after_an_edit_and_reports_editor_locations() {
         "initial={initial} failed={failed} recovered={recovered}"
     );
 }
+
+#[test]
+fn a_missing_host_linker_is_no_answer() {
+    let project = Project::new("", "");
+    let args = ["--target", other_systems()[0]];
+    project.write("app/build.rs", "fn main() {}");
+    let host = offhost::host_triple(&project.path("app")).unwrap();
+    project.write(
+        "app/.cargo/config.toml",
+        &format!("[target.{host}]\nlinker = \"missing-offhost-test-linker\"\n"),
+    );
+    let run = project.offhost(&args);
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert_eq!(run.target(0)["reason_code"], "toolchain_failure");
+    assert!(
+        run.target(0)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing-offhost-test-linker")
+    );
+    // The project's own mistake in the same build script is still a failure.
+    project.write("app/build.rs", "fn main() { let _: u32 = \"x\"; }");
+    assert_eq!(project.offhost(&args).code, 1);
+    project.write("app/build.rs", "fn main() {}");
+    std::fs::remove_file(project.path("app/.cargo/config.toml")).unwrap();
+    assert_eq!(project.offhost(&args).code, 0);
+}
+
+#[test]
+fn a_macro_built_only_for_this_computer_is_not_a_pass_elsewhere() {
+    let target = other_systems()[0];
+    let system = if target == LINUX { "linux" } else { "windows" };
+    let source = format!("#[cfg(target_os = \"{system}\")]\npub const N: u32 = \"x\";");
+    let project = Project::new("", &source);
+    let manifest = std::fs::read_to_string(project.path("app/Cargo.toml")).unwrap();
+    // The control is the same source as an ordinary library.
+    assert_eq!(project.offhost(&["--target", target]).code, 1);
+    project.write(
+        "app/Cargo.toml",
+        &format!("{manifest}[lib]\nproc-macro = true\n"),
+    );
+    let run = project.offhost(&["--target", target]);
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert_eq!(run.target(0)["reason_code"], "no_workspace_artifact");
+    // On this computer the macro really is compiled for the target.
+    let host = offhost::host_triple(&project.path("app")).unwrap();
+    let native = project.offhost(&["--target", &host]);
+    assert_eq!(native.code, 0, "{}", native.text);
+}

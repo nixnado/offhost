@@ -24,6 +24,8 @@
 * Recognize the OpenSSL 3.0 version probe for simulated headers when the host preprocessor is missing.
 * Return an error for unsupported preprocessing requests instead of answering with a compiler name.
 * Reject redirected directories inside the offhost tool tree and skip Windows directory junctions in watch mode.
+* Report a failed host linker or a compiler crash as unchecked instead of a project failure.
+* Stop counting procedural macros, which Cargo builds for the host, as checked for another platform.
 * Check each deliberate fixture error against its platform-specific source line, even when all hosts agree.
 
 ### Limitations

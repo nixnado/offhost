@@ -64,7 +64,7 @@ The Rust code of the packages you chose compiles for that platform, with the fea
 - the program runs, or its tests pass;
 - an installed library has the version your crate needs. OpenSSL is assumed to be 3.0, and `pkg-config` agrees to whatever version is asked for.
 
-Cargo must report at least one workspace artifact other than a build script. Cached artifacts count. If Cargo skips every target because required features are missing, the result is `Unchecked`. With a mix of enabled and skipped targets, use `--explain` to see which targets Cargo reported. Build scripts can select different Rust code when given simulated headers or libraries.
+Cargo must report at least one workspace artifact other than a build script. Procedural macros count only when the target is this computer's own, because Cargo builds them for the host. Cached artifacts count. If Cargo skips every target because required features are missing, the result is `Unchecked`. With a mix of enabled and skipped targets, use `--explain` to see which targets Cargo reported. Build scripts can select different Rust code when given simulated headers or libraries.
 
 The report lists the stand-ins that were used. Offhost associates tool calls with build scripts through `OUT_DIR`. It reuses evidence when Cargo reports the same build script invocation. This relies on Cargo's timestamp layout. If that layout is unknown, only live calls are listed. An empty list does not prove that native dependencies were verified.
 
@@ -129,5 +129,15 @@ Install Clippy, rustfmt, Python 3 and the Linux GNU and Windows MSVC targets for
 On a reference host with both foreign Rust targets installed, `make differential` collects one host's results under `target/comparison`. Use the default Cargo output location. With all three JSON files from the same revision, run `python3 tests/portability/compare.py compare`.
 
 `make bench` fetches the locked fixture dependencies and times the debug CLI with both dependencies enabled. Each worker count gets a fresh temporary build directory, one cold run and five warm runs. The warm figure is the median. Downloads are excluded.
+
+## Disclaimer
+
+Offhost is experimental. A pass is not a guarantee that your project builds, links or runs on the target platform. Verify it with a real build there before you release. Never link against or distribute files from the `offhost` output directory.
+
+The software is provided "as is", without warranties or conditions of any kind. See sections 7 and 8 of the [license](LICENSE) for the warranty disclaimer and limitation of liability.
+
+Third-party crates, tools and platforms named here belong to their owners. Naming them does not imply endorsement or affiliation.
+
+## License
 
 Licensed under [Apache-2.0](LICENSE).

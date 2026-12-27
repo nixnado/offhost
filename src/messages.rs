@@ -16,12 +16,23 @@ pub(crate) struct Seen {
     pub checked: BTreeSet<String>,
     pub scripts: BTreeMap<PathBuf, String>,
     pub reason_code: Option<UncheckedReason>,
+    /// The target is this computer's own, so host artifacts are checked for it too.
+    native: bool,
+    /// A compiler crash or failed link of a host program, which says nothing about the project.
+    tool_failure: Option<String>,
     /// Dependencies whose Rust code did not compile.
     pub broken_dependencies: BTreeSet<String>,
     pub finished: Option<bool>,
 }
 
 impl Seen {
+    pub fn new(native: bool) -> Self {
+        Self {
+            native,
+            ..Self::default()
+        }
+    }
+
     /// Takes one line of cargo's output. `members` are the package IDs of the workspace.
     pub fn line(&mut self, line: &str, members: &BTreeSet<String>) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -44,6 +55,8 @@ impl Seen {
                     target["name"].as_str(),
                 ) && members.contains(id)
                     && kind != "custom-build"
+                    // Cargo builds procedural macros for this computer, not for the target.
+                    && (kind != "proc-macro" || self.native)
                 {
                     self.checked
                         .insert(format!("{} {kind} {name}", package_name(id)));
@@ -77,6 +90,18 @@ impl Seen {
         {
             return;
         }
+        // Only build scripts and macros are linked during a check. Linker errors have no code or
+        // location. A compiler crash has its own level, "error: internal compiler error".
+        let linked = matches!(
+            value["target"]["kind"][0].as_str(),
+            Some("custom-build" | "proc-macro")
+        );
+        let unplaced = primary.is_none() && message["code"].is_null();
+        if level == "error" && (message["level"] != "error" || (linked && unplaced)) {
+            self.tool_failure
+                .get_or_insert_with(|| text(&message["message"]));
+            return;
+        }
         let found = Diagnostic {
             level: level.to_owned(),
             code: message["code"]["code"].as_str().map(str::to_owned),
@@ -106,10 +131,15 @@ impl Seen {
         if has("error") {
             return (Outcome::Failed, None);
         }
+        if let Some(failure) = &self.tool_failure {
+            self.reason_code = Some(ToolchainFailure);
+            let reason = format!("the Rust toolchain on this computer failed: {failure}");
+            return (Outcome::Unchecked, Some(reason.chars().take(400).collect()));
+        }
         if succeeded && self.finished == Some(true) && self.broken_dependencies.is_empty() {
             if self.checked.is_empty() {
                 self.reason_code = Some(NoWorkspaceArtifact);
-                return (Outcome::Unchecked, Some("Cargo checked no workspace targets. Check package selection and required features.".into()));
+                return (Outcome::Unchecked, Some("Cargo checked no workspace targets for this platform. Check package selection and required features. Procedural macros are built only for this computer.".into()));
             }
             return if deny_warnings && has("warning") {
                 (Outcome::Failed, None)
@@ -213,6 +243,16 @@ mod tests {
         assert_eq!(seen.own.len(), 1);
         assert_eq!(seen.own[0].package, "app");
         assert_eq!(seen.own[0].line, Some(7));
+    }
+
+    #[test]
+    fn a_compiler_crash_is_no_answer_but_does_not_hide_an_error() {
+        let crash = message(OWN, "error: internal compiler error");
+        let mut crashed = seen(&[crash.clone(), finished(false)]);
+        assert_eq!(crashed.judge(false, false, "").0, Outcome::Unchecked);
+        assert_eq!(crashed.reason_code, Some(UncheckedReason::ToolchainFailure));
+        let mut both = seen(&[crash, message(OWN, "error"), finished(false)]);
+        assert_eq!(both.judge(false, false, "").0, Outcome::Failed);
     }
 
     #[test]

@@ -15,6 +15,8 @@ rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
 
 In your own Cargo workspace, run `cargo offhost --explain`. On Windows the defaults are x86-64 Linux GNU and Apple silicon macOS. Check Windows separately with `cargo check`. If you only ship to Linux, install just the Linux target and pass `--target x86_64-unknown-linux-gnu`.
 
+On Linux or macOS, follow the [install steps](README.md#install). The defaults are the other two systems.
+
 ## Try a passing and a failing check
 
 From the offhost repository root:
@@ -37,6 +39,9 @@ The first check should report the fixture binary on both targets. The second ena
 | Edit a Linux-only module on Windows | `cargo offhost --target x86_64-unknown-linux-gnu --watch --short` | Save a workspace file to trigger another check. Use Ctrl+C to stop. |
 | Review a workspace change | `cargo offhost -p my-crate --all-targets --explain` | Replace the package name. Check that the expected binaries, examples and tests appear. Enable required features explicitly. |
 | Catch platform-specific lint failures | `cargo offhost clippy --deny-warnings` | Install Clippy first. Project warnings also fail this check. |
+| Check all three systems on one architecture | `cargo offhost --arch arm64 --parallel 2` | Install the [three targets](COMPATIBILITY.md#architecture-presets) first. A missing one is unchecked, not passed. |
+| See errors in VS Code | **Offhost: Check Portability** | Install the [extension](INTEGRATIONS.md#vs-code) and save your edits first. Diagnostics appear in Problems. |
+| Check a pull request in GitHub Actions | The [repository action](INTEGRATIONS.md#github-actions) | The step fails on project errors and unchecked targets. Read the saved JSON report for details. |
 | Collect CI diagnostics | `cargo offhost --locked --json` | Preserve the exit code. Inspect each target's `checked`, `stand_ins_by_package` and `reason_code`. |
 
 Run separate checks for feature combinations you ship. A cached artifact counts, and a passing package can still have a feature-gated binary that Cargo skipped.

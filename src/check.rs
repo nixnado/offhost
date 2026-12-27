@@ -343,7 +343,7 @@ fn check_one(
             String::from_utf8_lossy(&bytes).into_owned()
         })
     });
-    let mut seen = Seen::default();
+    let mut seen = Seen::new(target == host);
     if let Some(output) = child.stdout.take() {
         let mut output = BufReader::new(output);
         let mut line = Vec::new();
