@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     environment::{reject_link, stand_ins},
-    messages::Seen,
+    messages::{Seen, plain},
     report::{FORMAT, Outcome, Report, TargetReport, UncheckedReason},
 };
 
@@ -239,7 +239,7 @@ fn ask(program: &str, project: &Path, args: &[&str]) -> Result<String, Error> {
         .output()
         .map_err(|error| Error::Rust(format!("{program} did not start: {error}")))?;
     if !result.status.success() {
-        let text = String::from_utf8_lossy(&result.stderr);
+        let text = plain(&String::from_utf8_lossy(&result.stderr));
         return Err(Error::Rust(text.trim().to_owned()));
     }
     Ok(String::from_utf8_lossy(&result.stdout).into_owned())
@@ -349,6 +349,7 @@ fn check_one(
     let succeeded = child.wait().map_err(start)?.success();
     let stderr = errors
         .and_then(|reader| reader.join().ok())
+        .map(|text| plain(&text))
         .unwrap_or_default();
     (report.outcome, report.reason) = seen.judge(succeeded, request.deny_warnings, &stderr);
     report.reason_code = seen.reason_code;

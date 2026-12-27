@@ -236,13 +236,21 @@ fn a_build_script_that_stops_is_no_answer() {
         "native/build.rs",
         "fn main() { panic!(\"needs a real sysroot\") }",
     );
-    let run = project.offhost(&["--target", other_systems()[0]]);
-    assert_eq!(run.code, 2, "{}", run.text);
-    let reason = run.target(0)["reason"].as_str().unwrap().to_owned();
-    assert!(
-        reason.contains("native") && reason.contains("needs a real sysroot"),
-        "{reason}"
-    );
+    // CI often asks Cargo for color, which must not hide why it stopped.
+    for color in ["never", "always"] {
+        let run = project.offhost_with(
+            &["--target", other_systems()[0]],
+            &[("CARGO_TERM_COLOR", color)],
+        );
+        assert_eq!(run.code, 2, "{}", run.text);
+        let reason = run.target(0)["reason"].as_str().unwrap().to_owned();
+        assert!(
+            reason.starts_with("failed to run custom build command for `native")
+                && reason.contains("needs a real sysroot")
+                && !reason.contains('\u{1b}'),
+            "{color}: {reason}"
+        );
+    }
 }
 
 #[test]
