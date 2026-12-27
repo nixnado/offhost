@@ -17,7 +17,12 @@ function Invoke-OffhostPython {
         if (!$exe) { continue }
         $prefix = @()
         if ($name -eq 'py') { $prefix = @('-3') }
-        & $exe.Source @prefix -c 'import sys; sys.exit(sys.version_info.major != 3)' 2>$null
+        # Windows PowerShell turns redirected stderr into an error, which would end the search at
+        # the Microsoft Store placeholder.
+        & {
+            $ErrorActionPreference = 'Continue'
+            & $exe.Source @prefix -c 'import sys; sys.exit(sys.version_info.major != 3)' 2>$null
+        }
         if ($LASTEXITCODE -eq 0) {
             Invoke-OffhostStep $exe.Source @prefix -B @args
             return

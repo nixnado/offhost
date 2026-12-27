@@ -29,7 +29,7 @@ steps:
 
 For a separate project, check out a trusted copy of offhost in a subdirectory, install from that path and point `uses` to that directory. Set `working-directory` to the Cargo workspace. Keep runner permissions minimal. Build scripts run on the runner, so avoid secrets and shared writable caches for untrusted changes.
 
-Omit `targets` for the CLI defaults. Use space or newline separated triples for an explicit list. Defaults are one worker, `all-targets: 'false'` and `locked: 'true'`. The step fails on both project errors and incomplete checks. The `outcome` output is `passed`, `failed` or `unchecked`. The `report` output is a temporary file path when a valid report exists. A startup error leaves it unset. Review reports before sharing them.
+Omit `targets` for the CLI defaults. Use space or newline separated triples for an explicit list. Defaults are one worker, `all-targets: 'false'` and `locked: 'true'`. The step fails on both project errors and incomplete checks. Its log shows the diagnostics and the reason for each unchecked target. The `outcome` output is `passed`, `failed` or `unchecked`. The `report` output is a temporary file path when a valid report exists. A startup error leaves it unset. Review reports before sharing them.
 
 ## VS Code
 

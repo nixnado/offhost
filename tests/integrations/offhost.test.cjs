@@ -52,13 +52,35 @@ test('action preserves failures, missing targets and successes', t => {
         assert.equal(result.status, status, result.stderr);
         const outputs = fs.readFileSync(file, 'utf8').trim().split('\n');
         assert.equal(outputs[1], 'outcome=' + expected);
-        return JSON.parse(fs.readFileSync(outputs[0].slice(7), 'utf8'));
+        return {log: result.stdout, report: JSON.parse(fs.readFileSync(outputs[0].slice(7), 'utf8'))};
     }
-    const report = check(linux + '\n' + missing, 1, 'failed');
+    const {log, report} = check(linux + '\n' + missing, 1, 'failed');
     assert.equal(report.targets[1].outcome, 'unchecked');
+    assert.match(log, /error\[E0308\]/);
+    assert.match(log, /src.lib\.rs:1/);
+    assert.ok(log.includes(report.targets[1].reason));
+    // Project text must not be able to issue workflow commands.
+    const [, token] = log.match(/^::stop-commands::(\S+)$/m);
+    assert.ok(log.indexOf('stop-commands') < log.indexOf('E0308'));
+    assert.ok(log.indexOf('E0308') < log.indexOf('\n::' + token + '::'));
     check(missing, 2, 'unchecked');
     fs.writeFileSync(path.join(root, 'src/lib.rs'), 'pub const VALUE: u8 = 1;\n');
-    check(linux, 0, 'passed');
+    assert.doesNotMatch(check(linux, 0, 'passed').log, /error/);
+});
+
+test('action shows why offhost could not start', t => {
+    const root = fixture(t);
+    fs.writeFileSync(path.join(root, 'Cargo.toml'), 'not toml');
+    const file = path.join(root, 'output');
+    const result = spawnSync(process.execPath, [path.resolve(__dirname, '../../scripts/action.cjs')], {
+        cwd: root, encoding: 'utf8',
+        env: {...process.env, INPUT_TARGETS: linux, 'INPUT_WORKING-DIRECTORY': root,
+            RUNNER_TEMP: root, GITHUB_OUTPUT: file}
+    });
+    assert.equal(result.status, 2);
+    assert.match(result.stdout, /Cargo\.toml/);
+    assert.match(result.stderr, /No report/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'outcome=unchecked\n');
 });
 
 test('editor uses workspace trust and shows real Cargo diagnostics', async t => {
