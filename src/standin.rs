@@ -51,6 +51,10 @@ impl Tool {
     /// The stand-in a program name asks for, or none for the command's own name.
     pub fn named(program: &OsStr) -> Option<Self> {
         let stem = Path::new(program).file_stem()?.to_str()?;
+        // The name build scripts look for on PATH when they are not told of another.
+        if stem == "llvm-rc" {
+            return Some(Self::Resources);
+        }
         TOOLS
             .iter()
             .find(|(_, name)| *name == stem)
@@ -70,16 +74,17 @@ impl Tool {
 
     fn act(self, args: &[OsString]) -> io::Result<i32> {
         // Host build dependencies inherit the same PATH as target scripts.
-        if matches!(self, Self::Assembler | Self::Linker)
+        let on_path = match self {
+            Self::Assembler => Some("nasm"),
+            Self::Linker => Some("link.exe"),
+            Self::Resources => Some("llvm-rc"),
+            _ => None,
+        };
+        if let Some(name) = on_path
             && let Some(path) = std::env::var_os(HOST_PATH)
             && let Some(host) = std::env::var_os("HOST")
             && std::env::var_os("TARGET").as_ref() == Some(&host)
         {
-            let name = if self == Self::Assembler {
-                "nasm"
-            } else {
-                "link.exe"
-            };
             return Ok(Command::new(name)
                 .args(args)
                 .env("PATH", path)
@@ -113,6 +118,10 @@ impl Tool {
                 if let Some(path) = output(args) {
                     write(&path, b"")?;
                 }
+            }
+            // Asked with `/?` to learn whose compiler this is.
+            Self::Resources if has(args, "/?") => {
+                println!("OVERVIEW: LLVM Resource Converter\n  /no-preprocess");
             }
             Self::Resources => {
                 note("resource compiler")?;
@@ -286,6 +295,13 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
     if std::env::var_os(PREPROCESSING).is_some() {
         return Err(io::Error::other("recursive offhost preprocessor"));
     }
+    // A resource script is expanded only for the resource compiler, whose stand-in ignores what is
+    // in it. Its usual headers, such as windows.h, are not on this computer.
+    if let Some(script) = resource_script(args) {
+        note("resource compiler")?;
+        io::stdout().write_all(&fs::read(script)?)?;
+        return Ok(0);
+    }
     let simulated = std::env::var_os(HEADERS).is_some_and(|h| uses_headers(args, Path::new(&h)));
     if simulated {
         note(OPENSSL)?;
@@ -323,6 +339,13 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
         Ok(_) => return Err(io::Error::other("host preprocessing failed")),
     }
     Ok(0)
+}
+
+/// The script when the file to expand, which comes last, is one for the resource compiler.
+fn resource_script(args: &[OsString]) -> Option<&Path> {
+    let path = Path::new(args.last()?);
+    let known = path.extension()?.eq_ignore_ascii_case("rc");
+    (known && !path.to_string_lossy().starts_with('-')).then_some(path)
 }
 
 /// Include folders, definitions and source files.
@@ -397,6 +420,7 @@ mod tests {
     fn only_tool_names_ask_for_a_stand_in() {
         assert_eq!(Tool::named("/x/cc".as_ref()), Some(Tool::Compiler));
         assert_eq!(Tool::named("link.exe".as_ref()), Some(Tool::Linker));
+        assert_eq!(Tool::named("/x/llvm-rc".as_ref()), Some(Tool::Resources));
         assert_eq!(Tool::named("/x/cargo-offhost".as_ref()), None);
         assert_eq!(Tool::named("".as_ref()), None);
     }

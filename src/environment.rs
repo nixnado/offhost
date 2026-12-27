@@ -88,16 +88,19 @@ pub(crate) fn stand_ins(
     set(format!("PKG_CONFIG_ALLOW_CROSS_{under}"), "1".into());
     // Without a choice, CMake's helper looks for Visual Studio.
     set(format!("CMAKE_GENERATOR_{under}"), "Ninja".into());
-    // Build scripts for this target look for these on PATH: the assembler by itself, and the
-    // linker when they run rustc for a Windows program. Host build dependencies get the original PATH back.
+    // Build scripts for this target look for these on PATH: the assembler and the resource
+    // compiler by themselves, and the linker when they run rustc for a Windows program. Host
+    // build dependencies get the original PATH back.
     if target.ends_with("-msvc") && !cfg!(windows) {
-        place(path.join("link.exe"))?;
-        place(path.join("nasm"))?;
+        let names = ["link.exe", "nasm", "llvm-rc"];
+        for name in names {
+            place(path.join(name))?;
+        }
         // This folder precedes every host tool on PATH.
         let entries = fs::read_dir(&path).map_err(|e| Error::Io(path.clone(), e))?;
         for entry in entries {
             let name = entry.map_err(|e| Error::Io(path.clone(), e))?.file_name();
-            if name != "link.exe" && name != "nasm" {
+            if !names.iter().any(|known| name == *known) {
                 return Err(Error::Rust(format!(
                     "unexpected program in {}",
                     path.display()

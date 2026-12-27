@@ -10,14 +10,14 @@
 
 ## Install
 
-With Rust 1.98 or newer, from the repository root:
+With Rust 1.98 or newer:
 
 ```sh
-cargo install --path . --locked
+cargo install --git https://github.com/nixnado/offhost --locked
 rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
 ```
 
-If you have a [local binary archive](CONTRIBUTING.md#build-a-local-archive), choose the archive for the computer running Cargo. Verify its checksum, extract it and put `cargo-offhost` (or `cargo-offhost.exe`) on your PATH. Run `cargo offhost --version` to confirm. You still need Rust and the standard libraries for your target platforms.
+From a checkout, use `cargo install --path . --locked` instead. If you have a [local binary archive](CONTRIBUTING.md#build-a-local-archive), choose the archive for the computer running Cargo. Verify its checksum, extract it and put `cargo-offhost` (or `cargo-offhost.exe`) on your PATH. Run `cargo offhost --version` to confirm. You still need Rust and the standard libraries for your target platforms.
 
 ## Use
 
@@ -80,17 +80,17 @@ Offhost does not replace CI on the real platform; it finds compile errors before
 | CMake | crates built with `cmake`, such as `libz-ng-sys` |
 | `pkg-config` | installed libraries, such as GTK |
 | OpenSSL headers | `openssl-sys`, also with its `vendored` feature |
-| Windows resource compiler and linker | version resources and helper programs |
+| Windows resource compiler and linker | version resources and icons, with `embed-resource` or `winresource`, and helper programs |
 
 Crates that generate Rust from the platform's C headers with `bindgen`, or download files while building, may give no answer.
 
-For macro expansion the stand-in tries `clang` on Windows and `cc` elsewhere. Set `OFFHOST_HOST_CC` to the full path of a trusted host compiler that accepts `-E` to override this. If the compiler is missing, offhost can answer compiler family probes and the known `openssl-sys` version probe for its simulated headers. It cannot expand arbitrary headers on its own.
+For macro expansion the stand-in tries `clang` on Windows and `cc` elsewhere. Set `OFFHOST_HOST_CC` to the full path of a trusted host compiler that accepts `-E` to override this. If the compiler is missing, offhost can answer compiler family probes and the known `openssl-sys` version probe for its simulated headers. It cannot expand arbitrary headers on its own. Resource scripts (`.rc`) are passed on unexpanded, because the resource compiler stand-in does not read them, so mistakes in them and missing headers are not found.
 
 ## Safety
 
 - Like `cargo check`, offhost runs the build scripts and macros of your project and its dependencies. It adds no protection: use a sandbox for code you do not trust.
 - Offhost directs Cargo builds to the `offhost` subdirectory of the configured target directory (normally `target/offhost`), apart from your real builds, because the C libraries in it are empty.
-- Most stand-ins use target-specific variables. When checking MSVC from another system, offhost adds `nasm` and `link.exe` to `PATH`. These forward to the original search path for build scripts with matching `HOST` and `TARGET`. Other subprocesses can see the stand-ins. Use trusted build directories and caches.
+- Most stand-ins use target-specific variables. When checking MSVC from another system, offhost adds `nasm`, `llvm-rc` and `link.exe` to `PATH`. These forward to the original search path for build scripts with matching `HOST` and `TARGET`. Other subprocesses can see the stand-ins. Use trusted build directories and caches.
 
 ## Library
 

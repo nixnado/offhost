@@ -47,14 +47,39 @@ fn a_linux_desktop_library_found_with_pkg_config() {
 }
 
 #[cfg(not(windows))]
+fn builds_resources(build: &str, script: &str) {
+    use crate::project::WINDOWS;
+    let project = Project::new("", "");
+    let manifest = std::fs::read_to_string(project.path("app/Cargo.toml")).unwrap();
+    project.write(
+        "app/Cargo.toml",
+        &format!("{manifest}[build-dependencies]\n{build}\n"),
+    );
+    project.write("app/build.rs", &format!("fn main() {{ {script} }}"));
+    project.write(
+        "app/a.rc",
+        "#include <windows.h>\n1 VERSIONINFO\nBEGIN\nEND\n",
+    );
+    let run = project.offhost(&["--target", WINDOWS]);
+    assert_eq!(run.code, 0, "{build}: {}", run.text);
+    let used = &run.target(0)["stand_ins_by_package"]["app"];
+    assert!(
+        used.as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "resource compiler")),
+        "{build}: {used}"
+    );
+}
+
+#[cfg(not(windows))]
 #[test]
 #[ignore = "downloads crates"]
 fn windows_resources() {
-    use crate::project::WINDOWS;
-    let project = Project::new("", "");
-    project.write("app/build.rs", "fn main() { embed_resource::compile(\"a.rc\", embed_resource::NONE).manifest_optional().unwrap(); }");
-    project.write("app/a.rc", "1 VERSIONINFO\nBEGIN\nEND\n");
-    project.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[build-dependencies]\nembed-resource = \"3\"\n");
-    let run = project.offhost(&["--target", WINDOWS]);
-    assert_eq!(run.code, 0, "{}", run.text);
+    builds_resources(
+        "embed-resource = \"3\"",
+        "embed_resource::compile(\"a.rc\", embed_resource::NONE).manifest_required().unwrap();",
+    );
+    builds_resources(
+        "winresource = \"0.1\"",
+        "winresource::WindowsResource::new().set_resource_file(\"a.rc\").compile().unwrap();",
+    );
 }

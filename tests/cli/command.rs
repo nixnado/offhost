@@ -583,6 +583,85 @@ fn main() {
     }
 }
 
+#[test]
+fn a_resource_script_needs_no_platform_headers_but_c_code_still_does() {
+    let project = Project::new("", "");
+    // The steps `embed-resource` takes: name the compiler, expand the script, compile it.
+    project.write(
+        "app/build.rs",
+        r#"
+use std::{env, fs, process::{Command, Output}};
+fn main() {
+    let target = env::var("TARGET").unwrap().replace('-', "_");
+    let run = |name: &str, args: &[&str]| -> Output {
+        Command::new(env::var(format!("{name}_{target}")).unwrap()).args(args).output().unwrap()
+    };
+    let named = run("RC", &["-V", "/?"]);
+    assert!(String::from_utf8(named.stdout).unwrap().contains("Resource Converter"));
+    println!("cargo::rerun-if-env-changed=OFFHOST_TEST_SOURCE");
+    let source = env::var("OFFHOST_TEST_SOURCE").unwrap();
+    let expanded = run("CC", &["-Xclang", "-xc", "-DRC_INVOKED", "-E", "--", &source]);
+    assert!(expanded.status.success(), "could not expand {source}");
+    assert_eq!(expanded.stdout, fs::read(&source).unwrap());
+    let out = env::var("OUT_DIR").unwrap() + "/a.res";
+    assert!(run("RC", &["/fo", &out, "--", &source]).status.success());
+    assert!(fs::exists(out).unwrap());
+}
+"#,
+    );
+    let text = "#include <offhost-missing-header.h>\n";
+    project.write("app/a.rc", text);
+    project.write("app/a.c", text);
+    let target = other_systems()[0];
+    let check = |source| {
+        project.offhost_with(
+            &["--offline", "--target", target],
+            &[("OFFHOST_TEST_SOURCE", source)],
+        )
+    };
+    let run = check("a.rc");
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(
+        run.target(0)["stand_ins"],
+        serde_json::json!(["resource compiler"])
+    );
+    // The control: headers missing from C code are never waved through, nor is a missing script.
+    for source in ["a.c", "missing.rc"] {
+        let run = check(source);
+        assert_eq!(run.code, 2, "{source}: {}", run.text);
+        assert_eq!(run.target(0)["reason_code"], "build_script_failure");
+        assert!(run.text.contains(&format!("could not expand {source}")));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resource_compiler_is_found_on_path_only_for_windows() {
+    let project = Project::new("", "");
+    // The step `winresource` takes.
+    project.write(
+        "app/build.rs",
+        r#"
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap() + "/main_res.res";
+    let run = std::process::Command::new("llvm-rc").args([&format!("/fo{out}"), "a.rc"]).status();
+    assert!(run.expect("no llvm-rc").success());
+    assert!(std::fs::exists(out).unwrap());
+}
+"#,
+    );
+    let run = project.offhost(&["--offline", "--target", WINDOWS]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(
+        run.target(0)["stand_ins"],
+        serde_json::json!(["resource compiler"])
+    );
+    // The control: this computer's own target gets the real tool, or none.
+    let host = offhost::host_triple(&project.path("app")).unwrap();
+    let native = project.offhost(&["--offline", "--target", &host]);
+    assert_eq!(native.target(0)["stand_ins"], serde_json::json!([]));
+}
+
 #[cfg(unix)]
 #[test]
 fn unexpected_programs_cannot_enter_the_host_search_path() {
@@ -598,7 +677,7 @@ fn unexpected_programs_cannot_enter_the_host_search_path() {
 
 #[cfg(unix)]
 #[test]
-fn host_build_dependencies_keep_their_assembler() {
+fn host_build_dependencies_keep_their_assembler_and_resource_compiler() {
     use std::os::unix::fs::PermissionsExt;
     let project = Project::new("", "");
     project.package("helper", "", "");
@@ -616,16 +695,17 @@ helper={path="../helper"}
     project.write(
         "helper/build.rs",
         r#"fn main() {
-        let result = std::process::Command::new("nasm").arg("-v").output().unwrap();
-        assert_eq!(result.stdout,b"host");
+        for (tool, flag) in [("nasm", "-v"), ("llvm-rc", "/?")] {
+            let result = std::process::Command::new(tool).arg(flag).output().unwrap();
+            assert_eq!(result.stdout, b"host", "{tool}");
+        }
     }"#,
     );
-    project.write("bin/nasm", "#!/bin/sh\nprintf host\n");
-    std::fs::set_permissions(
-        project.path("bin/nasm"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    for tool in ["bin/nasm", "bin/llvm-rc"] {
+        project.write(tool, "#!/bin/sh\nprintf host\n");
+        std::fs::set_permissions(project.path(tool), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
     let path = std::env::var_os("PATH").unwrap();
     let path = std::env::join_paths(
         std::iter::once(project.path("bin")).chain(std::env::split_paths(&path)),
