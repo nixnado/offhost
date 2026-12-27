@@ -2,16 +2,11 @@
 
 `offhost` checks whether your Rust code compiles on Linux, Windows and macOS from whichever one you are using. You do not need a C compiler or SDK for the others.
 
-`cargo check --target x86_64-pc-windows-msvc` ought to do this. It compiles no Rust to machine code and links nothing. But if any dependency contains C code, its build script asks for a Windows C compiler and the check stops before it reaches your code. offhost gives those build scripts stand-in tools that accept any command and write empty files, so the Rust compiler gets to check all the Rust.
+`cargo check --target x86_64-pc-windows-msvc` can stop before it reaches your code when a dependency needs a Windows C compiler. Offhost gives supported build scripts stand-in tools that create placeholder files. This lets Rust check the selected targets. You still need a working host toolchain to build scripts and procedural macros.
 
-```console
-$ cargo offhost --target x86_64-pc-windows-msvc
-error[E0433]: cannot find `unix` in `os`
-  --> src/lib.rs:12:18
-...
-x86_64-pc-windows-msvc: does not pass, 1 error, 0 warnings (6.0s)
-  stand-ins: C archiver, C compiler
-```
+![Windows terminal showing Linux and macOS type errors with the broken feature, followed by passing checks without it](docs/demo.gif)
+
+[Try the demo](USECASES.md#try-a-passing-and-a-failing-check) · [Compatibility](COMPATIBILITY.md) · [Changelog](CHANGELOG.md)
 
 ## Install
 
@@ -19,15 +14,20 @@ With Rust 1.98 or newer, from the repository root:
 
 ```sh
 cargo install --path . --locked
-rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc
+rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
 ```
 
+If you have a [local binary archive](CONTRIBUTING.md#build-a-local-archive), choose the archive for the computer running Cargo. Verify its checksum, extract it and put `cargo-offhost` (or `cargo-offhost.exe`) on your PATH. Run `cargo offhost --version` to confirm. You still need Rust and the standard libraries for your target platforms.
+
 ## Use
+
+See [use cases](USECASES.md) for a Windows quick start, a working example with native dependencies and guidance on interpreting CI results.
 
 ```sh
 cargo offhost                                  # the other two systems
 cargo offhost clippy --deny-warnings           # requires the Clippy component
 cargo offhost --parallel 2                     # two Cargo processes
+cargo offhost --arch arm64 --parallel 2        # Linux, Windows and macOS on ARM64
 cargo offhost --watch --short                  # repeat on edits, one line per location
 cargo offhost --explain                        # show checked targets and tool use by package
 cargo offhost --all-targets --deny-warnings    # tests too, and fail on warnings
@@ -39,18 +39,22 @@ Other options go to `cargo check`. Offhost reserves `--target`, `--target-dir`, 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The Rust code compiles for every platform checked |
-| 1 | Your code does not compile for at least one |
-| 2 | There is no answer for at least one, or the command could not run |
+| 1 | At least one project check failed, even if another target was unchecked |
+| 2 | No project failure was reported and at least one answer is missing, or the command could not run |
 
 "No answer" is never reported as a pass. You get it when a target is not installed, when a build script needs something the stand-ins cannot give, or when a dependency does not compile with them.
 
 ## Local feedback
 
-`--parallel` accepts 1 to 3 and defaults to 1. Results keep the requested order. Parallel checks share available CPUs by default. Explicit Cargo job settings can increase resource use.
+`--parallel` accepts 1 to 3 and defaults to 1. Free workers pick up the next target immediately. Overlapping targets run once per invocation in order of first appearance in the report. Parallel checks share available CPUs by default. Explicit Cargo job settings can increase resource use.
 
-`--watch` checks immediately and scans the workspace every second for changes in file size or modification time. It skips symlinks, Git metadata, directories named `target` and the configured Cargo target directory. Dependencies outside the workspace are outside its scope. Stop with Ctrl-C. Use a single run for JSON.
+Use `--arch x86_64` or `--arch arm64` to check all three systems for that architecture, including a matching host. Repeat the flag for both architectures. See [setup and target names](COMPATIBILITY.md#architecture-presets).
+
+`--watch` checks immediately and scans the workspace every second for changes in file size or modification time. It skips symlinks, Windows directory reparse points (including junctions), Git metadata, directories named `target` and the configured Cargo target directory. Dependencies outside the workspace are outside its scope. Stop with Ctrl-C. Use a single run for JSON.
 
 The [VS Code task](.vscode/tasks.json) runs the installed command and sends diagnostics to the Problems panel. Choose **Tasks: Run Task** and **offhost: check portability**. Other editors can parse `--short` as `file:line: severity: message [targets]`.
+
+The [VS Code extension](editors/vscode/README.md) adds a command for trusted workspaces, target settings and diagnostics in Problems. See [integrations](INTEGRATIONS.md) for local installation, GitHub Actions and JSON reports.
 
 ## What a pass means
 
@@ -78,6 +82,8 @@ Offhost does not replace CI on the real platform; it finds compile errors before
 
 Crates that generate Rust from the platform's C headers with `bindgen`, or download files while building, may give no answer.
 
+For macro expansion the stand-in tries `clang` on Windows and `cc` elsewhere. Set `OFFHOST_HOST_CC` to the full path of a trusted host compiler that accepts `-E` to override this. If the compiler is missing, offhost can answer compiler family probes and the known `openssl-sys` version probe for its simulated headers. It cannot expand arbitrary headers on its own.
+
 ## Safety
 
 - Like `cargo check`, offhost runs the build scripts and macros of your project and its dependencies. It adds no protection: use a sandbox for code you do not trust.
@@ -102,6 +108,8 @@ JSON format 2 adds `checked`, `stand_ins_by_package` and `reason_code`. The pack
 
 ## Dependency compatibility
 
+See the [tested versions and results](COMPATIBILITY.md) for the Windows snapshot, including the published crate checks.
+
 Open the **compatibility** job summary in [CI](https://github.com/nixnado/offhost/actions/workflows/ci.yml) for the matrix associated with a revision. Each row compares a native Cargo build with offhost checks from both other systems. The [fixture](tests/portability/Cargo.toml) pins the dependencies and uses the same lockfile on all hosts.
 
 | Case | Expected native result on Apple silicon macOS, x86-64 Linux GNU and Windows MSVC |
@@ -113,6 +121,8 @@ Open the **compatibility** job summary in [CI](https://github.com/nixnado/offhos
 A missing reference, different Rust compiler, failed positive control, unexpected pass, unchecked result or different error location fails the comparison. These small cases exercise specific code paths. They cannot establish compatibility for every use of these crates.
 
 ## Development
+
+See [Contributing](CONTRIBUTING.md) for setup and Windows commands. Use the [security policy](SECURITY.md) to report sensitive issues.
 
 Install Clippy, rustfmt, Python 3 and the Linux GNU and Windows MSVC targets for `make check`. It runs formatting, Clippy and offline tests. `make test-real` checks published crates and downloads them.
 

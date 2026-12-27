@@ -122,38 +122,56 @@ pub(crate) fn validate(request: &Request) -> Result<(), Error> {
     Ok(())
 }
 
-/// Checks targets in bounded batches, preserving the requested order.
+/// Check each distinct target once and keep the order of first appearance.
 pub fn check(request: &Request) -> Result<Report, Error> {
     validate(request)?;
-    let host = host_triple(&request.project)?;
-    let workspace = workspace(request)?;
-    let targets = if request.targets.is_empty() {
+    // Workspace discovery and the host query use independent processes.
+    let (host, workspace) = thread::scope(|scope| {
+        let host = scope.spawn(|| host_triple(&request.project));
+        let workspace = workspace(request)?;
+        Ok::<_, Error>((
+            host.join()
+                .map_err(|_| Error::Rust("host query stopped".into()))??,
+            workspace,
+        ))
+    })?;
+    let mut targets = if request.targets.is_empty() {
         default_targets(&host)
     } else {
         request.targets.clone()
     };
-    let run = |target: &String| check_one(request, &workspace, &host, target);
-    let mut reports = Vec::with_capacity(targets.len());
-    for batch in targets.chunks(request.parallel) {
-        if let [single] = batch {
-            reports.push(run(single)?);
-        } else {
-            thread::scope(|scope| -> Result<(), Error> {
-                let handles: Vec<_> = batch
-                    .iter()
-                    .map(|target| scope.spawn(|| run(target)))
-                    .collect();
-                for handle in handles {
-                    reports.push(
-                        handle
-                            .join()
-                            .map_err(|_| Error::Rust("target worker stopped".into()))??,
-                    );
-                }
-                Ok(())
-            })?;
+    let mut seen = BTreeSet::new();
+    targets.retain(|t| seen.insert(t.clone()));
+    // Workers pick up the next target as soon as they finish a workspace.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || {
+        let mut completed = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(target) = targets.get(i) else { break };
+            completed.push((i, check_one(request, &workspace, &host, target)));
         }
-    }
+        completed
+    };
+    let mut completed = thread::scope(|scope| {
+        let handles: Vec<_> = (1..request.parallel.min(targets.len()))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        let mut results = worker();
+        for handle in handles {
+            results.extend(
+                handle
+                    .join()
+                    .map_err(|_| Error::Rust("target worker stopped".into()))?,
+            );
+        }
+        Ok::<_, Error>(results)
+    })?;
+    completed.sort_unstable_by_key(|(i, _)| *i);
+    let reports = completed
+        .into_iter()
+        .map(|(_, result)| result)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Report {
         format: FORMAT,
         targets: reports,

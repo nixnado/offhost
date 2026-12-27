@@ -1,7 +1,7 @@
 //! Published crates that need C code. These download them, so they run only when asked:
 //! `cargo test --test cli -- --ignored`.
 
-use crate::project::{LINUX, Project, WINDOWS, other_systems};
+use crate::project::{Project, other_systems};
 
 fn passes(dependency: &str, targets: &[&str]) {
     let project = Project::new(dependency, "");
@@ -13,7 +13,7 @@ fn passes(dependency: &str, targets: &[&str]) {
 
 #[test]
 #[ignore = "downloads crates"]
-fn openssl_installed_and_built_from_source() {
+fn openssl_default_and_vendored_features() {
     passes("openssl = \"0.10\"", &other_systems());
     passes(
         "openssl = { version = \"0.10\", features = [\"vendored\"] }",
@@ -39,23 +39,22 @@ fn libraries_built_with_cmake() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 #[ignore = "downloads crates"]
 fn a_linux_desktop_library_found_with_pkg_config() {
-    if !cfg!(target_os = "linux") {
-        passes("gtk = \"0.18\"", &[LINUX]);
-    }
+    passes("gtk = \"0.18\"", &[crate::project::LINUX]);
 }
 
+#[cfg(not(windows))]
 #[test]
 #[ignore = "downloads crates"]
 fn windows_resources() {
-    if !cfg!(windows) {
-        let project = Project::new("", "");
-        project.write("app/build.rs", "fn main() { embed_resource::compile(\"a.rc\", embed_resource::NONE).manifest_optional().unwrap(); }");
-        project.write("app/a.rc", "1 VERSIONINFO\nBEGIN\nEND\n");
-        project.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[build-dependencies]\nembed-resource = \"3\"\n");
-        let run = project.offhost(&["--target", WINDOWS]);
-        assert_eq!(run.code, 0, "{}", run.text);
-    }
+    use crate::project::WINDOWS;
+    let project = Project::new("", "");
+    project.write("app/build.rs", "fn main() { embed_resource::compile(\"a.rc\", embed_resource::NONE).manifest_optional().unwrap(); }");
+    project.write("app/a.rc", "1 VERSIONINFO\nBEGIN\nEND\n");
+    project.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[build-dependencies]\nembed-resource = \"3\"\n");
+    let run = project.offhost(&["--target", WINDOWS]);
+    assert_eq!(run.code, 0, "{}", run.text);
 }

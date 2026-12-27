@@ -1,0 +1,46 @@
+# Dependency compatibility
+
+This snapshot covers the unreleased working tree on x86-64 Windows MSVC with Rust 1.100.1. It records what the fixtures exercised. A cross-check covers Rust type checking only.
+
+## Architecture presets
+
+| System | `--arch x86_64` | `--arch arm64` |
+| --- | --- | --- |
+| Linux GNU | x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu |
+| Windows MSVC | x86_64-pc-windows-msvc | aarch64-pc-windows-msvc |
+| macOS | x86_64-apple-darwin | aarch64-apple-darwin |
+
+```sh
+rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin
+rustup target add aarch64-unknown-linux-gnu aarch64-pc-windows-msvc aarch64-apple-darwin
+cargo offhost --arch x86_64 --arch arm64 --parallel 3 --workspace --all-targets --locked
+```
+
+The offhost workspace passed this six-target Rust check from Windows. This is separate from the three native reference hosts below. Without a preset or explicit target, the original defaults still skip the host operating system. A missing standard library leaves that target unchecked.
+
+## Pinned comparison
+
+| Fixture | Windows x64 native build | Linux x64 GNU from Windows | Apple silicon macOS from Windows |
+| --- | --- | --- | --- |
+| ring 0.17.14 | Built and linked | Passed | Passed |
+| zstd 0.13.6 | Built and linked | Passed | Passed |
+| Both with `broken` enabled | E0308 on line 11 | E0308 on line 9 | E0308 on line 13 |
+
+The last row is a negative control. Each compiler must reject the corresponding assignment in [main.rs](tests/portability/src/main.rs). The [fixture lockfile](tests/portability/Cargo.lock) fixes the dependency graph.
+
+Native Linux and macOS results and checks originating on those systems are pending for this snapshot. The [CI comparison](https://github.com/nixnado/offhost/actions/workflows/ci.yml) requires all three hosts, matching fixtures and matching Rust versions.
+
+## Published crate checks
+
+These [smoke tests](tests/cli/real_crates.rs) create temporary projects. The versions below are Cargo requirements, so the resolved versions can change between runs.
+
+| Dependencies and options | Windows to Linux GNU |
+| --- | --- |
+| `openssl = "0.10"`, default and vendored, also with host preprocessor unavailable | Passed with simulated OpenSSL 3.0 |
+| `aws-lc-rs = "1"`, `ring = "0.17"`, `zstd = "0.13"`, `libgit2-sys = "0.18"` together | Passed |
+| `libz-sys = "1"`, defaults off, `zlib-ng` enabled | Passed |
+| `gtk = "0.18"` | Passed with simulated package discovery |
+
+The `embed-resource = "3"` test targets Windows from another system. It is excluded on Windows, just as the GTK test is excluded on Linux. These smoke tests do not check macOS as a destination.
+
+See [Contributing](CONTRIBUTING.md) to repeat the comparison. Treat an unchecked result as missing evidence. Always build and run on the destination before shipping.

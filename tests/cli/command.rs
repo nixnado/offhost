@@ -3,6 +3,71 @@
 
 use crate::project::{LINUX, Project, WINDOWS, other_systems};
 
+#[test]
+fn only_the_openssl_version_probe_gets_a_version_without_a_host_compiler() {
+    let project = Project::new("openssl-sys = { path = \"../openssl-sys\" }", "");
+    project.package("openssl-sys", "", "");
+    project.write(
+        "openssl-sys/build/expando.c",
+        r#"
+#include <openssl/opensslv.h>
+#define NEW_VERSION(a,b,c) RUST_VERSION_NEW_OPENSSL_##a##_##b##_##c
+NEW_VERSION(OPENSSL_VERSION_MAJOR, OPENSSL_VERSION_MINOR, OPENSSL_VERSION_PATCH)
+"#,
+    );
+    project.write(
+        "openssl-sys/build.rs",
+        r#"
+use std::{env, process::Command};
+fn main() {
+    let target = env::var("TARGET").unwrap().replace('-', "_");
+    let cc = env::var_os(format!("CC_{target}")).unwrap();
+    let headers = env::var(format!("{}_OPENSSL_INCLUDE_DIR", target.to_uppercase())).unwrap();
+    let probe = |path: &str| {
+        Command::new(&cc)
+            .env("OFFHOST_HOST_CC", "missing-offhost-test-compiler")
+            .args(["-E", "-I", path, "build/expando.c"]).output().unwrap()
+    };
+    assert!(!probe(&format!("{headers}-other")).status.success());
+    let version = probe(&headers);
+    assert!(version.status.success());
+    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "RUST_VERSION_NEW_OPENSSL_3_0_0");
+}
+"#,
+    );
+    for target in other_systems() {
+        let run = project.offhost(&["--target", target]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        assert_eq!(
+            run.target(0)["stand_ins_by_package"]["openssl-sys"],
+            serde_json::json!(["openssl 3.0"])
+        );
+    }
+}
+
+#[test]
+fn a_nested_preprocessor_stops_before_starting_another_compiler() {
+    let dir = tempfile::tempdir().unwrap();
+    let cc = dir
+        .path()
+        .join(format!("cc{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_cargo-offhost"), &cc).unwrap();
+    let mut command = std::process::Command::new(cc);
+    command
+        .arg("-E")
+        .env_remove("OFFHOST_LOG")
+        .env_remove("OFFHOST_PREPROCESSING")
+        .env("OFFHOST_HOST_CC", dir.path().join("missing"));
+    let unknown = command.output().unwrap();
+    assert!(!unknown.status.success());
+    let first = command.arg("detect_compiler_family.c").output().unwrap();
+    assert!(first.status.success());
+    assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "clang");
+    let nested = command.env("OFFHOST_PREPROCESSING", "1").output().unwrap();
+    assert!(!nested.status.success());
+    assert!(String::from_utf8_lossy(&nested.stderr).contains("recursive offhost preprocessor"));
+}
+
 /// Needs a C compiler and archiver for the target, checks what they wrote, and checks that the
 /// tools of this computer were left alone.
 const NATIVE_BUILD: &str = r##"
@@ -326,6 +391,40 @@ fn denied_warning_does_not_hide_a_stopped_build() {
     assert_eq!(run.target(0)["diagnostics"][0]["level"], "warning");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_junctions_are_rejected_inside_the_tool_tree() {
+    let project = Project::new("", "");
+    let root = project.path(&format!("app/target/offhost/{LINUX}"));
+    std::fs::create_dir_all(&root).unwrap();
+    project.write("outside/cc.exe", "preserve");
+    let junction = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "New-Item -ItemType Junction -Path tools -Target $env:TEST_DIRECTORY -ErrorAction Stop",
+        ])
+        .env("TEST_DIRECTORY", project.path("outside"))
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let run = project.offhost(&["--target", LINUX]);
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert!(
+        run.text.contains("refusing redirected path"),
+        "{}",
+        run.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path("outside/cc.exe")).unwrap(),
+        "preserve"
+    );
+    std::fs::remove_dir(root.join("tools")).unwrap();
+    assert_eq!(project.offhost(&["--target", LINUX]).code, 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symlink_cannot_redirect_the_tool_directory() {
@@ -454,6 +553,40 @@ fn identical_errors_are_printed_once_with_both_platforms() {
     );
     assert_eq!(text.matches("error[E0308]").count(), 1, "{text}");
     assert_eq!(text.matches("does not pass").count(), 2, "{text}");
+}
+
+#[test]
+fn overlapping_targets_check_each_workspace_once_and_preserve_errors() {
+    let project = Project::new("", "#[cfg(windows)] const BAD: u8 = false;");
+    let run = project.offhost(&[
+        "--workspace",
+        "--parallel",
+        "2",
+        "--target",
+        LINUX,
+        "--target",
+        LINUX,
+        "--target",
+        WINDOWS,
+    ]);
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert_eq!(run.target(0)["outcome"], "passed");
+    assert_eq!(run.target(1)["outcome"], "failed");
+    assert!(run.target(2).is_null());
+}
+
+#[test]
+fn architecture_presets_include_all_systems_even_when_a_target_is_missing() {
+    let project = Project::new("", "#[cfg(windows)] const BAD: u8 = false;");
+    let run = project.offhost(&["--arch", "x86_64", "--arch", "arm64", "--parallel", "2"]);
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert_eq!(run.target(0)["outcome"], "passed");
+    assert_eq!(run.target(1)["outcome"], "failed");
+    assert_eq!(run.target(2)["target"], "x86_64-apple-darwin");
+    assert_eq!(run.target(3)["target"], "aarch64-unknown-linux-gnu");
+    assert_eq!(run.target(4)["target"], "aarch64-pc-windows-msvc");
+    assert_eq!(run.target(5)["target"], "aarch64-apple-darwin");
+    assert_eq!(project.offhost(&["--arch", "invalid"]).code, 2);
 }
 
 #[test]

@@ -1,0 +1,26 @@
+name: Offhost portability check
+description: Check Rust portability with an installed cargo-offhost and save its JSON report
+inputs:
+  targets:
+    description: Space or newline separated Rust target triples. Empty uses offhost defaults.
+    default: ''
+  parallel:
+    description: Number of concurrent targets (1 to 3)
+    default: '1'
+  working-directory:
+    description: Cargo workspace directory
+    default: '.'
+  all-targets:
+    description: Include tests, examples and benches
+    default: 'false'
+  locked:
+    description: Require an up-to-date Cargo.lock
+    default: 'true'
+outputs:
+  report:
+    description: Absolute path of the format 2 JSON report when available
+  outcome:
+    description: passed, failed or unchecked
+runs:
+  using: node24
+  main: scripts/action.cjs

@@ -1,9 +1,8 @@
 //! Stand-ins for the C tools of another platform.
 //!
-//! The command answers under these names when a build script calls them. Each accepts any
-//! arguments, writes the output file it was asked for with nothing useful in it, and succeeds.
-//! That is enough for type-checking, which never reads the files, and useless for a real build,
-//! which is why offhost keeps its own build folder.
+//! The command answers under these names when a build script calls them. Supported operations
+//! create placeholder outputs or answer tool probes. The files cannot be used in a real build,
+//! so offhost keeps its own build folder.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -17,7 +16,7 @@ use std::{
 pub const LOG: &str = "OFFHOST_LOG";
 /// Tells a stand-in where the assumed headers are.
 pub const HEADERS: &str = "OFFHOST_HEADERS";
-/// The C compiler of this computer, used only to expand macros. The default is `cc`.
+/// Host preprocessor. Defaults to clang on Windows and cc elsewhere.
 pub const HOST_CC: &str = "OFFHOST_HOST_CC";
 
 pub(crate) const HOST_PATH: &str = "OFFHOST_HOST_PATH";
@@ -253,21 +252,46 @@ fn response(bytes: &[u8]) -> String {
     }
 }
 
-/// Expands macros with this computer's compiler, leaving out what is about the other platform.
-/// Build scripts use this to learn the compiler's family and a library's version. Without a
-/// compiler here, the answer is only the family.
-fn preprocess(args: &[OsString]) -> io::Result<i32> {
-    if let Some(headers) = std::env::var_os(HEADERS)
-        && args.iter().any(|argument| {
-            argument
-                .to_string_lossy()
-                .contains(headers.to_string_lossy().as_ref())
+// Only answer the openssl-sys version probe for our own simulated headers.
+// Other preprocessing requests must never receive an invented version.
+fn uses_headers(args: &[OsString], headers: &Path) -> bool {
+    args.iter().enumerate().any(|(i, arg)| {
+        (arg == "-I" && args.get(i + 1).is_some_and(|p| Path::new(p) == headers))
+            || arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("-I"))
+                .is_some_and(|p| Path::new(p) == headers)
+    })
+}
+
+fn openssl_probe(args: &[OsString]) -> bool {
+    let source = Path::new("build/expando.c");
+    std::env::var_os("CARGO_PKG_NAME").as_deref() == Some(OsStr::new("openssl-sys"))
+        && args.iter().any(|arg| Path::new(arg) == source)
+        && fs::read_to_string(source).is_ok_and(|text| {
+            text.contains("#include <openssl/opensslv.h>")
+            && text.contains("RUST_VERSION_NEW_OPENSSL_")
+            && text.contains(
+                "NEW_VERSION(OPENSSL_VERSION_MAJOR, OPENSSL_VERSION_MINOR, OPENSSL_VERSION_PATCH)",
+            )
         })
-    {
+}
+
+/// Expand macros with the host compiler when available.
+fn preprocess(args: &[OsString]) -> io::Result<i32> {
+    const ACTIVE: &str = "OFFHOST_PREPROCESSING";
+    if std::env::var_os(ACTIVE).is_some() {
+        return Err(io::Error::other("recursive offhost preprocessor"));
+    }
+    let simulated = std::env::var_os(HEADERS).is_some_and(|h| uses_headers(args, Path::new(&h)));
+    if simulated {
         note(OPENSSL)?;
     }
-    let host = std::env::var_os(HOST_CC).unwrap_or_else(|| "cc".into());
+    // Windows looks in the executable's own directory, which contains our cc.exe.
+    let default = if cfg!(windows) { "clang" } else { "cc" };
+    let host = std::env::var_os(HOST_CC).unwrap_or_else(|| default.into());
     let expanded = Command::new(host)
+        .env(ACTIVE, "1")
         .arg("-E")
         .args(portable(args))
         .stdin(Stdio::null())
@@ -275,7 +299,25 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
         .output();
     match expanded {
         Ok(result) if result.status.success() => io::stdout().write_all(&result.stdout)?,
-        _ => println!("clang"),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && simulated && openssl_probe(args) =>
+        {
+            println!("RUST_VERSION_NEW_OPENSSL_3_0_0");
+        }
+        // The cc crate only asks which compiler family to use for this probe.
+        // Arbitrary header expansion must not appear to succeed with that answer.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && args.iter().any(|arg| {
+                    Path::new(arg).file_name().is_some_and(|name| {
+                        name.to_string_lossy().ends_with("detect_compiler_family.c")
+                    })
+                }) =>
+        {
+            println!("clang")
+        }
+        Err(error) => return Err(error),
+        Ok(_) => return Err(io::Error::other("host preprocessing failed")),
     }
     Ok(0)
 }

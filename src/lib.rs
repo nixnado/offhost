@@ -1,10 +1,9 @@
 //! Type-check a Rust project for platforms other than this computer's, without a C toolchain for
 //! them.
 //!
-//! `cargo check --target` compiles no Rust to machine code and links nothing, yet it stops when a
-//! dependency's build script needs a C compiler for the other platform. offhost gives those build
-//! scripts stand-in tools that accept any command and write empty files. The Rust compiler then
-//! checks every line of Rust as it would on that platform.
+//! A dependency's build script can stop `cargo check --target` before it reaches your code.
+//! Offhost supplies stand-in tools for supported native dependencies so the Rust compiler
+//! can check the selected targets. Host build scripts and procedural macros still run.
 //!
 //! A pass means the Rust code compiles for the target. It does not mean the C code compiles, that
 //! the program links, or that it runs. When offhost cannot reach an answer it says

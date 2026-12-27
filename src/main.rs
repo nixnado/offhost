@@ -12,6 +12,7 @@ Usage: cargo offhost [options] [cargo check options]
 Options:
   --target <triple>   Check this platform. Repeat for more. Default: x86-64 Linux, x86-64
                       Windows and Apple silicon macOS, without this computer's system
+  --arch <name>       Linux GNU, Windows MSVC and macOS for arm64 or x86_64 (repeatable)
   --parallel <n>      Check up to 1, 2 or 3 targets at once (default 1)
   --watch             Repeat after workspace edits until interrupted
   --short             Print file:line diagnostics for editors
@@ -72,6 +73,16 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
             Some("--watch") => watch = true,
             Some("--short") => short = true,
             Some("--clippy") => request.clippy = true,
+            Some("--arch") => {
+                let arch = match args.next().as_deref().and_then(|a| a.to_str()) {
+                    Some("arm64" | "aarch64") => "aarch64",
+                    Some("x86_64") => "x86_64",
+                    _ => return Err("--arch expects arm64 or x86_64".into()),
+                };
+                for platform in ["unknown-linux-gnu", "pc-windows-msvc", "apple-darwin"] {
+                    request.targets.push(format!("{arch}-{platform}"));
+                }
+            }
             Some("--parallel") => {
                 request.parallel = args
                     .next()

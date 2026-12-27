@@ -27,6 +27,9 @@ fn snapshot(root: &Path, target: &Path) -> io::Result<Snapshot> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 result => result?,
             };
+            if crate::environment::redirected(&metadata) {
+                continue;
+            }
             if metadata.is_dir() {
                 dirs.push(path);
             } else if metadata.is_file() {

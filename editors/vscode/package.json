@@ -1,0 +1,64 @@
+{
+  "name": "offhost",
+  "displayName": "Offhost for Rust",
+  "description": "Type-check a Cargo workspace across platforms and show diagnostics in Problems.",
+  "version": "0.1.0",
+  "publisher": "nixnado",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nixnado/offhost.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters"
+  ],
+  "main": "./extension.js",
+  "files": ["extension.js", "report.js", "README.md", "LICENSE"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "offhost.check",
+        "title": "Offhost: Check Portability"
+      },
+      {
+        "command": "offhost.clear",
+        "title": "Offhost: Clear Diagnostics"
+      }
+    ],
+    "configuration": {
+      "title": "Offhost",
+      "properties": {
+        "offhost.targets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Rust target triples. An empty list uses offhost defaults."
+        },
+        "offhost.parallel": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3,
+          "default": 1,
+          "description": "Number of concurrent target checks."
+        },
+        "offhost.allTargets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include tests, examples and benches."
+        }
+      }
+    }
+  }
+}

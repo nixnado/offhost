@@ -10,13 +10,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Directory junctions can redirect traversal even when is_symlink is false.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
 // Refuse redirected paths in the tree we own. The Cargo target directory
 // itself may be a symlink chosen by the user.
 pub(crate) fn reject_link(path: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            Err(Error::Rust(format!("refusing symlink {}", path.display())))
-        }
+        Ok(meta) if redirected(&meta) => Err(Error::Rust(format!(
+            "refusing redirected path {}",
+            path.display()
+        ))),
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(Error::Io(path.to_owned(), error))
         }

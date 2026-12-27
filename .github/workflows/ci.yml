@@ -21,13 +21,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo run --locked -- --all-targets --locked --explain
       - run: cargo build --locked
+      - run: cargo run --locked -- --arch arm64 --arch x86_64 --parallel 2 --workspace --locked
+      - name: Add the checkout's CLI to PATH
+        shell: bash
+        run: echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test tests/integrations/offhost.test.cjs
+      - uses: ./
+        with:
+          all-targets: 'true'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -40,6 +51,11 @@ jobs:
           path: target/comparison/*.json
           if-no-files-found: error
       - run: cargo test --locked --test cli -- --ignored
+      - name: Check OpenSSL without a host preprocessor
+        if: runner.os == 'Windows'
+        env:
+          OFFHOST_HOST_CC: ${{ runner.temp }}\offhost-missing-compiler.exe
+        run: cargo test --locked --test cli -- --ignored --exact real_crates::openssl_default_and_vendored_features
 
   compatibility:
     needs: test
@@ -53,6 +69,12 @@ jobs:
           path: target/comparison
           merge-multiple: true
       - run: python3 tests/portability/compare.py compare >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compatibility
+          path: target/comparison/compatibility.json
+          if-no-files-found: error
 
   msrv:
     runs-on: ubuntu-latest
