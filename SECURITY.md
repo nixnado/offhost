@@ -17,7 +17,7 @@ The project is experimental. Please identify whether the issue affects the curre
 
 ## Dependency maintenance
 
-Dependabot checks the root crate, portability fixture and GitHub Actions weekly. CI checks both lockfiles against RustSec daily and when lockfiles change. Review failures in the Dependency advisories workflow. To repeat locally with cargo-audit installed, run
+Workflows pin each action to a commit. Dependabot checks the root crate, portability fixture and GitHub Actions weekly. CI checks both lockfiles against RustSec daily and when lockfiles change. Review failures in the Dependency advisories workflow. To repeat locally with cargo-audit installed, run
 
 ```sh
 cargo audit

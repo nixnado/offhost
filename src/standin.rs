@@ -20,6 +20,8 @@ pub const HEADERS: &str = "OFFHOST_HEADERS";
 pub const HOST_CC: &str = "OFFHOST_HOST_CC";
 
 pub(crate) const HOST_PATH: &str = "OFFHOST_HOST_PATH";
+/// Set while the host preprocessor runs, so it cannot start a stand-in again.
+pub(crate) const PREPROCESSING: &str = "OFFHOST_PREPROCESSING";
 pub(crate) const OPENSSL: &str = "openssl 3.0";
 const EMPTY_ARCHIVE: &[u8] = b"!<arch>\n";
 
@@ -49,6 +51,10 @@ impl Tool {
     /// The stand-in a program name asks for, or none for the command's own name.
     pub fn named(program: &OsStr) -> Option<Self> {
         let stem = Path::new(program).file_stem()?.to_str()?;
+        // The name build scripts look for on PATH when they are not told of another.
+        if stem == "llvm-rc" {
+            return Some(Self::Resources);
+        }
         TOOLS
             .iter()
             .find(|(_, name)| *name == stem)
@@ -68,16 +74,17 @@ impl Tool {
 
     fn act(self, args: &[OsString]) -> io::Result<i32> {
         // Host build dependencies inherit the same PATH as target scripts.
-        if matches!(self, Self::Assembler | Self::Linker)
+        let on_path = match self {
+            Self::Assembler => Some("nasm"),
+            Self::Linker => Some("link.exe"),
+            Self::Resources => Some("llvm-rc"),
+            _ => None,
+        };
+        if let Some(name) = on_path
             && let Some(path) = std::env::var_os(HOST_PATH)
             && let Some(host) = std::env::var_os("HOST")
             && std::env::var_os("TARGET").as_ref() == Some(&host)
         {
-            let name = if self == Self::Assembler {
-                "nasm"
-            } else {
-                "link.exe"
-            };
             return Ok(Command::new(name)
                 .args(args)
                 .env("PATH", path)
@@ -111,6 +118,10 @@ impl Tool {
                 if let Some(path) = output(args) {
                     write(&path, b"")?;
                 }
+            }
+            // Asked with `/?` to learn whose compiler this is.
+            Self::Resources if has(args, "/?") => {
+                println!("OVERVIEW: LLVM Resource Converter\n  /no-preprocess");
             }
             Self::Resources => {
                 note("resource compiler")?;
@@ -173,32 +184,34 @@ fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| known.contains(&extension))
 }
 
-/// `-o path`, `-opath`, `/Fopath`, `/fo path` and their dash forms.
+/// `-o path`, `-opath`, `/Fopath`, `/fo path` and their dash forms. The last one counts, as it
+/// does for the real tools.
 fn output(args: &[OsString]) -> Option<PathBuf> {
+    let mut found = None;
     let mut args = args.iter();
     while let Some(argument) = args.next() {
         let Some(text) = argument.to_str() else {
             continue;
         };
         if matches!(text, "-o" | "/fo" | "-fo" | "/FO" | "/Fo" | "-Fo") {
-            return args.next().map(PathBuf::from);
+            found = args.next().map(PathBuf::from).or(found);
+            continue;
         }
         for prefix in ["/Fo", "-Fo", "/fo", "-fo"] {
             // `-fomit-frame-pointer` and `-force_load` are not outputs: a path is.
             if let Some(path) = text.strip_prefix(prefix)
                 && (prefix.contains('F') || Path::new(path).extension().is_some())
             {
-                return Some(PathBuf::from(path.trim_start_matches(':')));
+                found = Some(PathBuf::from(path.trim_start_matches(':')));
             }
         }
-        if let Some(path) = text.strip_prefix("-o") {
-            let is_path = path.contains(['/', '\\', '.']);
-            if is_path {
-                return Some(PathBuf::from(path));
-            }
+        if let Some(path) = text.strip_prefix("-o")
+            && path.contains(['/', '\\', '.'])
+        {
+            found = Some(PathBuf::from(path));
         }
     }
-    None
+    found
 }
 
 fn archive(args: &[OsString]) -> Option<PathBuf> {
@@ -279,9 +292,15 @@ fn openssl_probe(args: &[OsString]) -> bool {
 
 /// Expand macros with the host compiler when available.
 fn preprocess(args: &[OsString]) -> io::Result<i32> {
-    const ACTIVE: &str = "OFFHOST_PREPROCESSING";
-    if std::env::var_os(ACTIVE).is_some() {
+    if std::env::var_os(PREPROCESSING).is_some() {
         return Err(io::Error::other("recursive offhost preprocessor"));
+    }
+    // A resource script is expanded only for the resource compiler, whose stand-in ignores what is
+    // in it. Its usual headers, such as windows.h, are not on this computer.
+    if let Some(script) = resource_script(args) {
+        note("resource compiler")?;
+        io::stdout().write_all(&fs::read(script)?)?;
+        return Ok(0);
     }
     let simulated = std::env::var_os(HEADERS).is_some_and(|h| uses_headers(args, Path::new(&h)));
     if simulated {
@@ -291,7 +310,7 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
     let default = if cfg!(windows) { "clang" } else { "cc" };
     let host = std::env::var_os(HOST_CC).unwrap_or_else(|| default.into());
     let expanded = Command::new(host)
-        .env(ACTIVE, "1")
+        .env(PREPROCESSING, "1")
         .arg("-E")
         .args(portable(args))
         .stdin(Stdio::null())
@@ -320,6 +339,13 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
         Ok(_) => return Err(io::Error::other("host preprocessing failed")),
     }
     Ok(0)
+}
+
+/// The script when the file to expand, which comes last, is one for the resource compiler.
+fn resource_script(args: &[OsString]) -> Option<&Path> {
+    let path = Path::new(args.last()?);
+    let known = path.extension()?.eq_ignore_ascii_case("rc");
+    (known && !path.to_string_lossy().starts_with('-')).then_some(path)
 }
 
 /// Include folders, definitions and source files.
@@ -355,21 +381,31 @@ fn pkg_config(args: &[OsString]) -> io::Result<i32> {
         .filter(|argument| !argument.starts_with("--"))
         .flat_map(|argument| argument.split_whitespace())
         .collect();
-    let mut lowest = None;
-    for (at, word) in words.iter().enumerate() {
-        if matches!(*word, ">=" | "=" | ">") {
-            lowest = words.get(at + 1).copied();
-        }
-    }
     if let Some(library) = words.first() {
         note(&format!("pkg-config {library}"))?;
     }
     if args.iter().any(|argument| argument == "--modversion") {
-        println!("{}", lowest.unwrap_or("99.0.0"));
+        println!("{}", version(&words));
     } else {
         println!();
     }
     Ok(0)
+}
+
+/// The version that meets the last lower bound asked for. A longer version sorts after its
+/// prefix, so `1.0.1` meets `> 1.0`.
+fn version(words: &[&str]) -> String {
+    let mut found = None;
+    for (at, word) in words.iter().enumerate() {
+        if let Some(bound) = words.get(at + 1) {
+            match *word {
+                ">=" | "=" => found = Some((*bound).to_owned()),
+                ">" => found = Some(format!("{bound}.1")),
+                _ => {}
+            }
+        }
+    }
+    found.unwrap_or_else(|| "99.0.0".to_owned())
 }
 
 #[cfg(test)]
@@ -384,6 +420,7 @@ mod tests {
     fn only_tool_names_ask_for_a_stand_in() {
         assert_eq!(Tool::named("/x/cc".as_ref()), Some(Tool::Compiler));
         assert_eq!(Tool::named("link.exe".as_ref()), Some(Tool::Linker));
+        assert_eq!(Tool::named("/x/llvm-rc".as_ref()), Some(Tool::Resources));
         assert_eq!(Tool::named("/x/cargo-offhost".as_ref()), None);
         assert_eq!(Tool::named("".as_ref()), None);
     }
@@ -397,6 +434,17 @@ mod tests {
         assert_eq!(found(&["/fo", "a.res"]).as_deref(), Some("a.res"));
         assert_eq!(found(&["-fomit-frame-pointer", "a.c"]), None);
         assert_eq!(found(&["-force", "-c", "a.c"]), None);
+        assert_eq!(found(&["-o", "a.o", "-o", "b.o"]).as_deref(), Some("b.o"));
+        assert_eq!(found(&["-Foa.obj", "-Fob.obj"]).as_deref(), Some("b.obj"));
+    }
+
+    #[test]
+    fn pkg_config_versions_meet_the_bound_asked_for() {
+        assert_eq!(version(&["foo", ">=", "1.2"]), "1.2");
+        assert_eq!(version(&["foo", ">", "1.0"]), "1.0.1");
+        assert_eq!(version(&["foo", ">=", "1.0", "foo", "<", "2.0"]), "1.0");
+        assert_eq!(version(&["foo"]), "99.0.0");
+        assert_eq!(version(&["foo", ">"]), "99.0.0");
     }
 
     #[test]

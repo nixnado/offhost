@@ -46,6 +46,58 @@ fn main() {
 }
 
 #[test]
+fn an_unreadable_record_of_stand_ins_is_no_answer_but_hides_no_error() {
+    // The build script uses the C stand-ins and leaves a line offhost cannot read.
+    let corrupted = |source: &str| {
+        let project = Project::new("native = { path = \"../native\" }", source);
+        native(&project);
+        let build = NATIVE_BUILD.replace(
+            "fn main() {",
+            "fn main() {\n    use std::io::Write;\n    \
+             std::fs::OpenOptions::new().append(true).create(true)\
+             .open(env::var(\"OFFHOST_LOG\").unwrap()).unwrap()\
+             .write_all(b\"not json\\n\").unwrap();",
+        );
+        project.write("native/build.rs", &build);
+        project.offhost(&["--target", other_systems()[0]])
+    };
+    let run = corrupted("");
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert_eq!(run.target(0)["outcome"], "unchecked");
+    assert_eq!(run.target(0)["reason_code"], "unreadable_evidence");
+    let run = corrupted("pub const BAD: u8 = false;");
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert_eq!(run.target(0)["outcome"], "failed");
+}
+
+#[test]
+fn offhost_variables_from_the_callers_environment_are_ignored() {
+    let project = Project::new("", "");
+    project.write(
+        "app/build.rs",
+        r#"
+fn main() {
+    println!("cargo:rerun-if-env-changed=OFFHOST_PREPROCESSING");
+    let cc = std::env::var_os(format!("CC_{}", std::env::var("TARGET").unwrap().replace('-', "_"))).unwrap();
+    let out = std::process::Command::new(cc)
+        .env("OFFHOST_HOST_CC", "missing-offhost-test-compiler")
+        .args(["-E", "detect_compiler_family.c"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+"#,
+    );
+    let target = other_systems()[0];
+    let control = project.offhost_with(&["--target", target], &[]);
+    assert_eq!(control.code, 0, "{}", control.text);
+    let inherited = [
+        ("OFFHOST_PREPROCESSING", "1"),
+        ("OFFHOST_HOST_PATH", "/nowhere"),
+    ];
+    let run = project.offhost_with(&["--target", target], &inherited);
+    assert_eq!(run.code, 0, "{}", run.text);
+}
+
+#[test]
 fn a_nested_preprocessor_stops_before_starting_another_compiler() {
     let dir = tempfile::tempdir().unwrap();
     let cc = dir
@@ -184,13 +236,21 @@ fn a_build_script_that_stops_is_no_answer() {
         "native/build.rs",
         "fn main() { panic!(\"needs a real sysroot\") }",
     );
-    let run = project.offhost(&["--target", other_systems()[0]]);
-    assert_eq!(run.code, 2, "{}", run.text);
-    let reason = run.target(0)["reason"].as_str().unwrap().to_owned();
-    assert!(
-        reason.contains("native") && reason.contains("needs a real sysroot"),
-        "{reason}"
-    );
+    // CI often asks Cargo for color, which must not hide why it stopped.
+    for color in ["never", "always"] {
+        let run = project.offhost_with(
+            &["--target", other_systems()[0]],
+            &[("CARGO_TERM_COLOR", color)],
+        );
+        assert_eq!(run.code, 2, "{}", run.text);
+        let reason = run.target(0)["reason"].as_str().unwrap().to_owned();
+        assert!(
+            reason.starts_with("failed to run custom build command for `native")
+                && reason.contains("needs a real sysroot")
+                && !reason.contains('\u{1b}'),
+            "{color}: {reason}"
+        );
+    }
 }
 
 #[test]
@@ -493,6 +553,123 @@ fn explain_lists_only_active_native_dependencies() {
     assert_eq!(run.target(0)["stand_ins"], serde_json::json!([]));
 }
 
+#[test]
+fn installed_libraries_and_cmake_are_simulated_only_for_the_target() {
+    let project = Project::new("found = { path = \"../found\" }", "");
+    project.package("found", "", "");
+    project.write(
+        "found/build.rs",
+        r#"
+use std::{env, process::Command};
+fn main() {
+    let under = |name: &str| env::var(name).unwrap().replace('-', "_");
+    let (target, host) = (under("TARGET"), under("HOST"));
+    assert!(env::var_os(format!("PKG_CONFIG_{host}")).is_none(), "host pkg-config changed");
+    let tool = |name: &str| env::var(format!("{name}_{target}")).expect("no tool for the target");
+    let run = |name: &str, args: &[&str]| {
+        let out = Command::new(tool(name)).args(args).output().unwrap();
+        assert!(out.status.success(), "{name} {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(run("PKG_CONFIG", &["--modversion", "libfoo >= 1.2"]), "1.2");
+    assert_eq!(run("PKG_CONFIG", &["--modversion", "libfoo > 1.0"]), "1.0.1");
+    assert_eq!(run("PKG_CONFIG", &["--libs", "--cflags", "libfoo"]), "");
+    assert!(run("CMAKE", &["--version"]).starts_with("cmake version 3."));
+    run("CMAKE", &["-S", ".", "-B", "build"]);
+}
+"#,
+    );
+    for target in other_systems() {
+        let plain = project.cargo(&["check", "--offline", "--target", target]);
+        assert!(!plain.status.success(), "the control needs no stand-ins");
+        let run = project.offhost(&["--offline", "--target", target]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        assert_eq!(
+            run.target(0)["stand_ins_by_package"]["found"],
+            serde_json::json!(["cmake", "pkg-config libfoo"])
+        );
+    }
+}
+
+#[test]
+fn a_resource_script_needs_no_platform_headers_but_c_code_still_does() {
+    let project = Project::new("", "");
+    // The steps `embed-resource` takes: name the compiler, expand the script, compile it.
+    project.write(
+        "app/build.rs",
+        r#"
+use std::{env, fs, process::{Command, Output}};
+fn main() {
+    let target = env::var("TARGET").unwrap().replace('-', "_");
+    let run = |name: &str, args: &[&str]| -> Output {
+        Command::new(env::var(format!("{name}_{target}")).unwrap()).args(args).output().unwrap()
+    };
+    let named = run("RC", &["-V", "/?"]);
+    assert!(String::from_utf8(named.stdout).unwrap().contains("Resource Converter"));
+    println!("cargo::rerun-if-env-changed=OFFHOST_TEST_SOURCE");
+    let source = env::var("OFFHOST_TEST_SOURCE").unwrap();
+    let expanded = run("CC", &["-Xclang", "-xc", "-DRC_INVOKED", "-E", "--", &source]);
+    assert!(expanded.status.success(), "could not expand {source}");
+    assert_eq!(expanded.stdout, fs::read(&source).unwrap());
+    let out = env::var("OUT_DIR").unwrap() + "/a.res";
+    assert!(run("RC", &["/fo", &out, "--", &source]).status.success());
+    assert!(fs::exists(out).unwrap());
+}
+"#,
+    );
+    let text = "#include <offhost-missing-header.h>\n";
+    project.write("app/a.rc", text);
+    project.write("app/a.c", text);
+    let target = other_systems()[0];
+    let check = |source| {
+        project.offhost_with(
+            &["--offline", "--target", target],
+            &[("OFFHOST_TEST_SOURCE", source)],
+        )
+    };
+    let run = check("a.rc");
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(
+        run.target(0)["stand_ins"],
+        serde_json::json!(["resource compiler"])
+    );
+    // The control: headers missing from C code are never waved through, nor is a missing script.
+    for source in ["a.c", "missing.rc"] {
+        let run = check(source);
+        assert_eq!(run.code, 2, "{source}: {}", run.text);
+        assert_eq!(run.target(0)["reason_code"], "build_script_failure");
+        assert!(run.text.contains(&format!("could not expand {source}")));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resource_compiler_is_found_on_path_only_for_windows() {
+    let project = Project::new("", "");
+    // The step `winresource` takes.
+    project.write(
+        "app/build.rs",
+        r#"
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap() + "/main_res.res";
+    let run = std::process::Command::new("llvm-rc").args([&format!("/fo{out}"), "a.rc"]).status();
+    assert!(run.expect("no llvm-rc").success());
+    assert!(std::fs::exists(out).unwrap());
+}
+"#,
+    );
+    let run = project.offhost(&["--offline", "--target", WINDOWS]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(
+        run.target(0)["stand_ins"],
+        serde_json::json!(["resource compiler"])
+    );
+    // The control: this computer's own target gets the real tool, or none.
+    let host = offhost::host_triple(&project.path("app")).unwrap();
+    let native = project.offhost(&["--offline", "--target", &host]);
+    assert_eq!(native.target(0)["stand_ins"], serde_json::json!([]));
+}
+
 #[cfg(unix)]
 #[test]
 fn unexpected_programs_cannot_enter_the_host_search_path() {
@@ -508,7 +685,7 @@ fn unexpected_programs_cannot_enter_the_host_search_path() {
 
 #[cfg(unix)]
 #[test]
-fn host_build_dependencies_keep_their_assembler() {
+fn host_build_dependencies_keep_their_assembler_and_resource_compiler() {
     use std::os::unix::fs::PermissionsExt;
     let project = Project::new("", "");
     project.package("helper", "", "");
@@ -526,16 +703,17 @@ helper={path="../helper"}
     project.write(
         "helper/build.rs",
         r#"fn main() {
-        let result = std::process::Command::new("nasm").arg("-v").output().unwrap();
-        assert_eq!(result.stdout,b"host");
+        for (tool, flag) in [("nasm", "-v"), ("llvm-rc", "/?")] {
+            let result = std::process::Command::new(tool).arg(flag).output().unwrap();
+            assert_eq!(result.stdout, b"host", "{tool}");
+        }
     }"#,
     );
-    project.write("bin/nasm", "#!/bin/sh\nprintf host\n");
-    std::fs::set_permissions(
-        project.path("bin/nasm"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    for tool in ["bin/nasm", "bin/llvm-rc"] {
+        project.write(tool, "#!/bin/sh\nprintf host\n");
+        std::fs::set_permissions(project.path(tool), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
     let path = std::env::var_os("PATH").unwrap();
     let path = std::env::join_paths(
         std::iter::once(project.path("bin")).chain(std::env::split_paths(&path)),
@@ -606,6 +784,13 @@ fn architecture_presets_include_all_systems_even_when_a_target_is_missing() {
     assert_eq!(run.target(4)["target"], "aarch64-pc-windows-msvc");
     assert_eq!(run.target(5)["target"], "aarch64-apple-darwin");
     assert_eq!(project.offhost(&["--arch", "invalid"]).code, 2);
+    // The attached forms select the same targets.
+    let attached = project.offhost(&["--arch=x86_64", "--arch=arm64", "--parallel=2"]);
+    assert_eq!(attached.code, 1, "{}", attached.text);
+    for at in 0..6 {
+        assert_eq!(attached.target(at)["target"], run.target(at)["target"]);
+    }
+    assert_eq!(project.offhost(&["--parallel=4"]).code, 2);
 }
 
 #[test]
@@ -640,6 +825,28 @@ fn clippy_finds_a_lint_that_check_allows() {
 }
 
 #[test]
+fn options_after_a_double_dash_go_to_the_compiler() {
+    let project = Project::new("", "pub fn f(x:bool)->bool { x == true }");
+    let target = other_systems()[0];
+    let run = project.offhost(&["--clippy", "--target", target]);
+    assert_eq!(run.code, 0, "the lint only warns: {}", run.text);
+    let denied = project.offhost(&["--clippy", "--target", target, "--", "-D", "warnings"]);
+    assert_eq!(denied.code, 1, "{}", denied.text);
+    // Offhost does not take an option of its own from the compiler's part, and does not
+    // refuse a reserved Cargo option there.
+    for option in ["--deny-warnings", "--config=x"] {
+        let run = project.offhost(&["--clippy", "--target", target, "--", option]);
+        assert_eq!(run.code, 2, "{option}: {}", run.text);
+        assert_eq!(
+            run.target(0)["outcome"],
+            "unchecked",
+            "{option}: {}",
+            run.text
+        );
+    }
+}
+
+#[test]
 fn watch_recovers_after_an_edit_and_reports_editor_locations() {
     use std::{
         io::{BufRead, BufReader},
@@ -647,7 +854,9 @@ fn watch_recovers_after_an_edit_and_reports_editor_locations() {
         sync::mpsc,
         time::Duration,
     };
-    let project = Project::new("", "");
+    // A module folder named `target` is source, not build output.
+    let project = Project::new("", "mod target;");
+    project.write("app/src/target/mod.rs", "");
     let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-offhost"))
         .current_dir(project.path("app"))
         .env_remove("CARGO_TARGET_DIR")
@@ -685,9 +894,9 @@ fn watch_recovers_after_an_edit_and_reports_editor_locations() {
         false
     };
     let initial = wait(": compiles");
-    project.write("app/src/lib.rs", "pub const BAD:u8=false;");
-    let failed = initial && wait("src/lib.rs:1: error:");
-    project.write("app/src/lib.rs", "pub const GOOD:u8=42;");
+    project.write("app/src/target/mod.rs", "pub const BAD:u8=false;");
+    let failed = initial && wait("src/target/mod.rs:1: error:");
+    project.write("app/src/target/mod.rs", "pub const GOOD:u8=42;");
     let recovered = failed && wait(": compiles");
     let _ = child.kill();
     child.wait().unwrap();

@@ -17,10 +17,10 @@ fn snapshot(root: &Path, target: &Path) -> io::Result<Snapshot> {
     let mut files = Snapshot::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
+        for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path == target || entry.file_name() == ".git" || entry.file_name() == "target" {
+            if path == target || entry.file_name() == ".git" {
                 continue;
             }
             let metadata = match entry.metadata() {
@@ -28,6 +28,14 @@ fn snapshot(root: &Path, target: &Path) -> io::Result<Snapshot> {
                 result => result?,
             };
             if crate::environment::redirected(&metadata) {
+                continue;
+            }
+            // Nested packages keep their own build output beside their manifest. A source
+            // folder that happens to be called `target` is still watched.
+            if metadata.is_dir()
+                && entry.file_name() == "target"
+                && dir.join("Cargo.toml").is_file()
+            {
                 continue;
             }
             if metadata.is_dir() {

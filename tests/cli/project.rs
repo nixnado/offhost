@@ -66,8 +66,13 @@ impl Project {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Output {
+        self.run_with(program, args, &[])
+    }
+
+    fn run_with(&self, program: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(program)
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(self.path("app"))
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_BUILD_DIR")
@@ -80,8 +85,13 @@ impl Project {
     }
 
     pub fn offhost(&self, args: &[&str]) -> Run {
+        self.offhost_with(args, &[])
+    }
+
+    /// Runs offhost with these variables added to its environment.
+    pub fn offhost_with(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let args = [&["offhost", "--json"], args].concat();
-        let output = self.run(env!("CARGO_BIN_EXE_cargo-offhost"), &args);
+        let output = self.run_with(env!("CARGO_BIN_EXE_cargo-offhost"), &args, env);
         let text = if output.stdout.is_empty() {
             output.stderr
         } else {
