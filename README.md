@@ -117,7 +117,7 @@ Open the **compatibility** job summary in [CI](https://github.com/nixnado/offhos
 | Case | Expected native result on Apple silicon macOS, x86-64 Linux GNU and Windows MSVC |
 | --- | --- |
 | ring 0.17.14 | Build and link |
-| zstd 0.13.6 | Build and link |
+| zstd 0.14.6 | Build and link |
 | Both with the broken feature | E0308 on the platform-specific line |
 
 A missing reference, different Rust compiler, failed positive control, unexpected pass, unchecked result or different error location fails the comparison. These small cases exercise specific code paths. They cannot establish compatibility for every use of these crates.
