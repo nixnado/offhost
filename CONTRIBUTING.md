@@ -30,7 +30,9 @@ Cargo may need to fetch dependencies the first time. The CLI behaviour tests use
 
 Run `.\dev.ps1 package` on Windows or `python3 scripts/package.py` on Linux or macOS. The script builds the locked release profile, checks the version on the native host and writes an archive and a SHA-256 file under `target/dist`. It does not publish anything.
 
-Prefer native builds on x86-64 Windows MSVC, x86-64 Linux GNU and Apple silicon macOS. For a cross-build, pass `--target` to the Python script and configure a real target linker and system libraries. Do not use offhost stand-ins to build binaries. Run the resulting command on its destination before distribution.
+The Linux archive is a static musl build, so it does not depend on the C library of the computer that runs it. Add its target first with `rustup target add x86_64-unknown-linux-musl`.
+
+Prefer native builds on x86-64 Windows MSVC, x86-64 Linux and Apple silicon macOS. For a cross-build, pass `--target` to the Python script and configure a real target linker and system libraries. Do not use offhost stand-ins to build binaries. Run the resulting command on its destination before distribution.
 
 Compare `Get-FileHash -Algorithm SHA256 <archive>` with the trusted checksum on Windows. From the archive directory, use `sha256sum -c <archive>.sha256` on Linux or `shasum -a 256 -c <archive>.sha256` on macOS. Checksums alone do not authenticate the producer.
 
@@ -51,7 +53,7 @@ In a pull request, describe the behaviour, commands run, host and target triples
 
 ## Linux and minimum Rust checks
 
-CI runs the offline suite on Rust 1.98.0, native ARM64 Linux GNU and x86-64 Linux musl. The musl job runs the musl binary on Ubuntu with a GNU host toolchain. It does not test Alpine packaging. To repeat the extra x86-64 checks after setup, run
+CI runs the offline suite on Rust 1.98.0, native ARM64 Linux GNU and x86-64 Linux musl. The musl job runs the musl binary on Ubuntu with a GNU host toolchain. The archive workflow also starts the packaged Linux binary on Alpine. To repeat the extra x86-64 checks after setup, run
 
 ```sh
 rustup toolchain install 1.98.0 --profile minimal --component clippy --target x86_64-pc-windows-msvc

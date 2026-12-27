@@ -9,7 +9,8 @@ import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
+LINUX = "x86_64-unknown-linux-musl"
+TARGETS = ("x86_64-pc-windows-msvc", LINUX, "aarch64-apple-darwin")
 
 
 def output(*args):
@@ -19,8 +20,11 @@ def output(*args):
 def main():
     host = next(line.split()[1] for line in output("rustc", "-vV").splitlines()
                 if line.startswith("host:"))
+    # A GNU build needs at least the C library of the computer that built it. A musl build is
+    # static, so one archive runs on any x86-64 Linux, this one included.
+    native = LINUX if host == "x86_64-unknown-linux-gnu" else host
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=TARGETS, default=host)
+    parser.add_argument("--target", choices=TARGETS, default=native)
     target = parser.parse_args().target
     if target not in TARGETS:
         parser.error("Choose a supported target with --target")
@@ -31,7 +35,7 @@ def main():
     windows = target.endswith("windows-msvc")
     name = "cargo-offhost.exe" if windows else "cargo-offhost"
     binary = Path(metadata["target_directory"]) / target / "release" / name
-    if target == host:
+    if target == native:
         if output(binary, "--version") != f"offhost {version}":
             raise SystemExit("Unexpected version from native binary")
     else:
