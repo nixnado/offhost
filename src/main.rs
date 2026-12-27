@@ -7,7 +7,7 @@ use offhost::{Outcome, Report, Request, TargetReport, check, standin::Tool};
 const HELP: &str = "\
 Type-check a Rust project for other platforms, without a C toolchain for them.
 
-Usage: cargo offhost [options] [cargo check options]
+Usage: cargo offhost [clippy] [options] [cargo check options] [-- compiler options]
 
 Options:
   --target <triple>   Check this platform. Repeat for more. Default: x86-64 Linux, x86-64
@@ -16,7 +16,7 @@ Options:
   --parallel <n>      Check up to 1, 2 or 3 targets at once (default 1)
   --watch             Repeat after workspace edits until interrupted
   --short             Print file:line diagnostics for editors
-  --clippy            Run cargo clippy instead of cargo check
+  clippy, --clippy    Run cargo clippy instead of cargo check
   --deny-warnings     Count warnings in the project's own code as failures
   --explain           List workspace targets checked and assumptions
   --json              Print the report as JSON
@@ -24,7 +24,7 @@ Options:
   -V, --version       Print the version
 
 Anything else goes to `cargo check`, for example -p <package>, --all-targets, --features,
---locked and --offline.
+--locked and --offline. Everything after -- goes to the compiler unread, as with cargo clippy.
 
 Exit code: 0 every platform passed, 1 the project does not compile for one, 2 no answer for one.
 
@@ -71,6 +71,12 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
         };
         let mut value = || inline.take().or_else(|| args.next());
         match name {
+            // The rest belongs to the compiler, even where it looks like an offhost option.
+            Some("--") => {
+                request.cargo_args.push(argument);
+                request.cargo_args.extend(args.by_ref());
+                break;
+            }
             Some("-h" | "--help") => {
                 print!("{HELP}");
                 return Ok(0);
