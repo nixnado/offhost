@@ -6,6 +6,8 @@ const {randomUUID} = require('node:crypto');
 const {parseReport, targetArgs} = require('../editors/vscode/report');
 
 const input = name => process.env['INPUT_' + name.toUpperCase()] || '';
+// Step outputs exist only inside a workflow. Without them the log and exit code still report.
+const output = text => process.env.GITHUB_OUTPUT && fs.appendFileSync(process.env.GITHUB_OUTPUT, text);
 function enabled(name, fallback) {
     const value = input(name) || fallback;
     if (!['true', 'false'].includes(value)) throw Error('Invalid boolean input for ' + name);
@@ -48,7 +50,7 @@ function run() {
     const dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'offhost-'));
     const file = path.join(dir, 'report.json');
     fs.writeFileSync(file, result.stdout);
-    fs.appendFileSync(process.env.GITHUB_OUTPUT, 'report=' + file + '\noutcome=' + outcome + '\n');
+    output('report=' + file + '\noutcome=' + outcome + '\n');
     const lines = report.targets.map(row => row.target + '  ' + row.outcome +
         '  (' + row.checked.length + ' checked, ' + row.diagnostics.length + ' diagnostics)');
     show(diagnostics(report));
@@ -59,7 +61,7 @@ function run() {
     process.exitCode = result.status;
 }
 try { run(); } catch (err) {
-    fs.appendFileSync(process.env.GITHUB_OUTPUT, 'outcome=unchecked\n');
+    output('outcome=unchecked\n');
     console.error('Offhost could not complete. ' + err.message.split('\n')[0]);
     process.exitCode = 2;
 }

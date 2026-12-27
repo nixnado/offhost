@@ -16,7 +16,7 @@ cargo offhost --version
 
 In your project, run `cargo check` for Linux and `cargo offhost --explain` for Windows and macOS. For Windows alone, install just the MSVC target and run `cargo offhost --target x86_64-pc-windows-msvc`. To see both outcomes first, [try the fixture](#try-a-passing-and-a-failing-check).
 
-When checking MSVC from Linux, offhost puts `nasm` and `link.exe` first on `PATH` for build scripts. Build scripts for this computer get the real `nasm` back. See [the safety notes](README.md#safety).
+When checking MSVC from Linux, offhost puts `nasm`, `llvm-rc` and `link.exe` first on `PATH` for build scripts. Build scripts for this computer get the real tools back. See [the safety notes](README.md#safety).
 
 Another Linux target, such as `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-gnu`, also gets stand-ins, even if you have a real C toolchain for it. Its `pkg-config` then agrees that every library exists. If plain `cargo check --target …` already works for that target, use it instead.
 
