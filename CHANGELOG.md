@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
+
+First release.
 
 ### Added
 
@@ -9,12 +11,13 @@
 * Check all three operating systems for ARM64 or x86-64 with repeatable `--arch` options.
 * Run checks through a repository-local GitHub Action or the VS Code extension.
 * Export the three-host comparison as JSON alongside the Markdown table.
-
 * Check Rust across Linux, Windows and macOS with isolated stand-ins for native tools.
 * Run Clippy, check multiple targets in parallel, watch workspace edits and report diagnostics in editors.
 * Inspect checked targets and simulated dependencies with `--explain` or JSON format 2.
 * Compare native and cross results for pinned dependencies with deliberate platform-specific errors.
 * Run development tasks with PowerShell and build local archives with SHA-256 checksums.
+* Check projects that compile Windows resources with `embed-resource` or `winresource` from Linux and macOS.
+* Ship the Linux archive as a static binary that runs on any x86-64 distribution.
 
 ### Changed
 
@@ -22,6 +25,7 @@
 
 ### Fixed
 
+* Name the build script that stopped the check when Cargo's output is colored, as it often is in CI.
 * Watch source folders named `target`. Only build output beside a `Cargo.toml` is skipped.
 * Keep the stand-in copies on Windows when they are unchanged, instead of rewriting them on every check.
 * Keep the start and the end of long Cargo error output, so the first error still names what stopped the build.

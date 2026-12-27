@@ -1,6 +1,6 @@
 # Offhost for Rust
 
-Install cargo-offhost from the repository and add the Rust target libraries with rustup. Confirm `cargo offhost --version` works in the environment running VS Code.
+Install the command with `cargo install offhost --locked` and add the Rust target libraries with rustup. Confirm `cargo offhost --version` works in the environment running VS Code.
 
 From the repository root, see [integration instructions](../../INTEGRATIONS.md) for local VSIX packaging and installation.
 

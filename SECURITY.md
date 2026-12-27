@@ -2,7 +2,7 @@
 
 ## Reporting a problem
 
-Use [GitHub private vulnerability reporting](https://github.com/nixnado/offhost/security/advisories/new) if available. If you cannot open a private report, open an issue asking the maintainer to arrange a private channel. Leave the details out of the public issue.
+Use [GitHub private vulnerability reporting](https://github.com/nixnado/offhost/security/advisories/new). If you cannot open a private report, open an issue asking the maintainer to arrange a private channel. Leave the details out of the public issue.
 
 Include the offhost revision, host and target triples, Rust version, expected behaviour and observed impact. A small synthetic project helps. Remove credentials, private paths and proprietary source from logs and examples. Wait for a private response before sharing sensitive material.
 

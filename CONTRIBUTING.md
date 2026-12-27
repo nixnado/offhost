@@ -75,7 +75,8 @@ The Linux benchmark workflow stores a report for each push to main for up to 90 
 
 1. Review the changelog and version in Cargo.toml. Check CI, the compatibility report and dependency advisories for the release revision.
 2. Run the archive workflow manually for a rehearsal. It uploads workflow artifacts only.
-3. Push a reviewed tag matching the package version, for example `v0.1.0`. Restrict creation and updates of release tags to maintainers in repository settings.
-4. The workflow tests and packages the three hosts, checks the tag and checksums, attests the files and creates a draft GitHub release. Inspect the assets and edit the generated notes before publishing manually. This workflow never publishes to crates.io.
+3. Run `cargo publish --dry-run --locked` on the release revision, then `cargo publish --locked`. A published version cannot be replaced, only yanked.
+4. Push a reviewed tag matching the package version, for example `v0.1.0`. Restrict creation and updates of release tags to maintainers in repository settings.
+5. The workflow tests and packages the three hosts, checks the tag and checksums, attests the files and creates a draft GitHub release. Inspect the assets and edit the generated notes before publishing manually. This workflow never publishes to crates.io.
 
 Verify a downloaded archive with `gh attestation verify <archive> --repo nixnado/offhost` and the checksum command above. Check the reported workflow and revision against the intended release.

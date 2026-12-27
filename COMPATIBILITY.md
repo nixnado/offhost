@@ -1,6 +1,6 @@
 # Dependency compatibility
 
-This snapshot covers the unreleased working tree on x86-64 Windows MSVC with Rust 1.100.1, with Linux and macOS results added where marked. It records what the fixtures exercised. A cross-check covers Rust type checking only.
+These results cover offhost 0.1.0. They were taken shortly before its release on x86-64 Windows MSVC with Rust 1.100.1, with Linux and macOS results added where marked. It records what the fixtures exercised. A cross-check covers Rust type checking only.
 
 ## Architecture presets
 

@@ -6,10 +6,10 @@ If plain `cargo check --target …` already reaches your code, keep using it. Fo
 
 ## Start on Linux
 
-From a trusted checkout with Rust 1.98 or newer, a host C compiler and a linker, install the CLI and the two default targets.
+With Rust 1.98 or newer, a host C compiler and a linker, install the CLI and the two default targets.
 
 ```sh
-cargo install --path . --locked
+cargo install offhost --locked
 rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
 cargo offhost --version
 ```
@@ -24,10 +24,10 @@ For a small CI runner, start with one worker. Compare `make bench` results befor
 
 ## Start on Windows
 
-From a trusted checkout of offhost in PowerShell, with Rust 1.98 or newer and a working host Rust toolchain:
+In PowerShell, with Rust 1.98 or newer and a working host Rust toolchain:
 
 ```powershell
-cargo install --path . --locked
+cargo install offhost --locked
 rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
 ```
 

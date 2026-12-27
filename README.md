@@ -13,11 +13,11 @@
 With Rust 1.98 or newer:
 
 ```sh
-cargo install --git https://github.com/nixnado/offhost --locked
+cargo install offhost --locked
 rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
 ```
 
-From a checkout, use `cargo install --path . --locked` instead. If you have a [local binary archive](CONTRIBUTING.md#build-a-local-archive), choose the archive for the computer running Cargo. The Linux one runs on any x86-64 distribution. Verify its checksum, extract it and put `cargo-offhost` (or `cargo-offhost.exe`) on your PATH. Run `cargo offhost --version` to confirm. You still need Rust and the standard libraries for your target platforms.
+For unreleased changes, use `cargo install --git https://github.com/nixnado/offhost --locked`, or `cargo install --path . --locked` from a checkout. If you use a binary archive from the [releases page](https://github.com/nixnado/offhost/releases) or [your own build](CONTRIBUTING.md#build-a-local-archive), choose the archive for the computer running Cargo. The Linux one runs on any x86-64 distribution. Verify its checksum, extract it and put `cargo-offhost` (or `cargo-offhost.exe`) on your PATH. Run `cargo offhost --version` to confirm. You still need Rust and the standard libraries for your target platforms.
 
 ## Use
 
