@@ -29,6 +29,10 @@
 * Use the last output option given to the compiler stand-in, as real compilers do.
 * Answer a strict `pkg-config` lower bound such as `> 1.0` with a version that meets it.
 * Ignore offhost's internal variables when the caller's environment already sets them.
+* Pass everything after `--` to the compiler without reading it as offhost or reserved Cargo options, and list `clippy` in the help.
+* Report a target whose record of stand-in use is unreadable as unchecked, with the new `unreadable_evidence` reason code, instead of stopping every target.
+* Write GitHub Action outputs only when the runner provides an output file, so errors outside a workflow still show their cause.
+* Read the command once per target when comparing the stand-in copies on Windows.
 * Prevent the Windows compiler stand-in from recursively starting itself during preprocessing.
 * Recognize the OpenSSL 3.0 version probe for simulated headers when the host preprocessor is missing.
 * Return an error for unsupported preprocessing requests instead of answering with a compiler name.

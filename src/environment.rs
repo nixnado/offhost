@@ -61,7 +61,8 @@ pub(crate) fn stand_ins(
     let headers = tools.join("openssl/include");
     let libraries = tools.join("openssl/lib");
     let suffix = std::env::consts::EXE_SUFFIX;
-    let place = |file: PathBuf| place(program, &file).map(|()| file);
+    let program = Program::new(program);
+    let place = |file: PathBuf| place(&program, &file).map(|()| file);
 
     let mut env = BTreeMap::new();
     let mut set = |name: String, value: OsString| {
@@ -122,19 +123,47 @@ pub(crate) fn stand_ins(
     Ok(env)
 }
 
-/// Makes `file` run `program`.
-fn place(program: &Path, file: &Path) -> Result<(), Error> {
+/// The command, read at most once however many copies are compared with it.
+struct Program<'a> {
+    path: &'a Path,
+    #[cfg_attr(unix, allow(dead_code))]
+    bytes: std::cell::OnceCell<Option<Vec<u8>>>,
+}
+
+impl<'a> Program<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            bytes: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether `copy` is already a byte-for-byte copy of the command, and not a link.
+    #[cfg_attr(unix, allow(dead_code))]
+    fn copied_to(&self, copy: &Path) -> bool {
+        let Some(bytes) = self.bytes.get_or_init(|| fs::read(self.path).ok()) else {
+            return false;
+        };
+        fs::symlink_metadata(copy)
+            .is_ok_and(|placed| placed.is_file() && placed.len() == bytes.len() as u64)
+            && fs::read(copy).is_ok_and(|now| now == *bytes)
+    }
+}
+
+/// Makes `file` run the command.
+fn place(program: &Program, file: &Path) -> Result<(), Error> {
+    let program_path = program.path;
     let failed = |error| Error::Io(file.to_owned(), error);
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder).map_err(failed)?;
     }
     #[cfg(unix)]
-    if fs::read_link(file).is_ok_and(|dest| dest == program) {
+    if fs::read_link(file).is_ok_and(|dest| dest == program_path) {
         return Ok(());
     }
     // Rewriting an executable on every run costs disk writes and virus scans on Windows.
     #[cfg(not(unix))]
-    if same_content(program, file) {
+    if program.copied_to(file) {
         return Ok(());
     }
     match fs::remove_file(file) {
@@ -142,21 +171,10 @@ fn place(program: &Path, file: &Path) -> Result<(), Error> {
         _ => {}
     }
     #[cfg(unix)]
-    let placed = std::os::unix::fs::symlink(program, file);
+    let placed = std::os::unix::fs::symlink(program_path, file);
     #[cfg(not(unix))]
-    let placed = fs::copy(program, file).map(|_| ());
+    let placed = fs::copy(program_path, file).map(|_| ());
     placed.map_err(failed)
-}
-
-/// Whether `copy` is already a byte-for-byte copy of `program`, and not a link.
-#[cfg_attr(unix, allow(dead_code))]
-fn same_content(program: &Path, copy: &Path) -> bool {
-    let (Ok(source), Ok(placed)) = (fs::metadata(program), fs::symlink_metadata(copy)) else {
-        return false;
-    };
-    placed.is_file()
-        && source.len() == placed.len()
-        && fs::read(program).is_ok_and(|bytes| fs::read(copy).is_ok_and(|now| now == bytes))
 }
 
 /// Headers and libraries that say OpenSSL 3.0 is installed. Its Rust bindings only read the
@@ -208,12 +226,16 @@ mod tests {
         let program = folder.path().join("program");
         let copy = folder.path().join("copy");
         fs::write(&program, b"new build").unwrap();
-        assert!(!same_content(&program, &copy), "missing copy");
+        let command = Program::new(&program);
+        assert!(!command.copied_to(&copy), "missing copy");
         fs::write(&copy, b"old build").unwrap();
-        assert!(!same_content(&program, &copy), "same size, other bytes");
+        assert!(!command.copied_to(&copy), "same size, other bytes");
         fs::write(&copy, b"older").unwrap();
-        assert!(!same_content(&program, &copy), "other size");
+        assert!(!command.copied_to(&copy), "other size");
         fs::copy(&program, &copy).unwrap();
-        assert!(same_content(&program, &copy));
+        assert!(command.copied_to(&copy));
+        // The command is read once and compared with every copy.
+        fs::write(&program, b"replaced!").unwrap();
+        assert!(command.copied_to(&copy));
     }
 }

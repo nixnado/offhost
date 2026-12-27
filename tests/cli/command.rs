@@ -46,6 +46,31 @@ fn main() {
 }
 
 #[test]
+fn an_unreadable_record_of_stand_ins_is_no_answer_but_hides_no_error() {
+    // The build script uses the C stand-ins and leaves a line offhost cannot read.
+    let corrupted = |source: &str| {
+        let project = Project::new("native = { path = \"../native\" }", source);
+        native(&project);
+        let build = NATIVE_BUILD.replace(
+            "fn main() {",
+            "fn main() {\n    use std::io::Write;\n    \
+             std::fs::OpenOptions::new().append(true).create(true)\
+             .open(env::var(\"OFFHOST_LOG\").unwrap()).unwrap()\
+             .write_all(b\"not json\\n\").unwrap();",
+        );
+        project.write("native/build.rs", &build);
+        project.offhost(&["--target", other_systems()[0]])
+    };
+    let run = corrupted("");
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert_eq!(run.target(0)["outcome"], "unchecked");
+    assert_eq!(run.target(0)["reason_code"], "unreadable_evidence");
+    let run = corrupted("pub const BAD: u8 = false;");
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert_eq!(run.target(0)["outcome"], "failed");
+}
+
+#[test]
 fn offhost_variables_from_the_callers_environment_are_ignored() {
     let project = Project::new("", "");
     project.write(
@@ -709,6 +734,28 @@ fn clippy_finds_a_lint_that_check_allows() {
         run.target(0)["diagnostics"][0]["code"],
         "clippy::bool_comparison"
     );
+}
+
+#[test]
+fn options_after_a_double_dash_go_to_the_compiler() {
+    let project = Project::new("", "pub fn f(x:bool)->bool { x == true }");
+    let target = other_systems()[0];
+    let run = project.offhost(&["--clippy", "--target", target]);
+    assert_eq!(run.code, 0, "the lint only warns: {}", run.text);
+    let denied = project.offhost(&["--clippy", "--target", target, "--", "-D", "warnings"]);
+    assert_eq!(denied.code, 1, "{}", denied.text);
+    // Offhost does not take an option of its own from the compiler's part, and does not
+    // refuse a reserved Cargo option there.
+    for option in ["--deny-warnings", "--config=x"] {
+        let run = project.offhost(&["--clippy", "--target", target, "--", option]);
+        assert_eq!(run.code, 2, "{option}: {}", run.text);
+        assert_eq!(
+            run.target(0)["outcome"],
+            "unchecked",
+            "{option}: {}",
+            run.text
+        );
+    }
 }
 
 #[test]

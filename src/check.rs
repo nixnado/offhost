@@ -110,7 +110,8 @@ pub(crate) fn validate(request: &Request) -> Result<(), Error> {
             return Err(Error::Rust("--target needs a Rust target triple".into()));
         }
     }
-    for arg in &request.cargo_args {
+    // What follows `--` goes to the compiler, not to Cargo.
+    for arg in request.cargo_args.iter().take_while(|arg| *arg != "--") {
         let arg = arg.to_string_lossy();
         let option = arg.split('=').next().unwrap_or_default();
         if ["--target", "--target-dir", "--message-format", "--config"].contains(&option) {
@@ -214,7 +215,10 @@ pub(crate) fn workspace(request: &Request) -> Result<Workspace, Error> {
 }
 
 fn manifest_path(args: &[OsString]) -> Option<String> {
-    let mut args = args.iter().filter_map(|argument| argument.to_str());
+    let mut args = args
+        .iter()
+        .take_while(|argument| *argument != "--")
+        .filter_map(|argument| argument.to_str());
     while let Some(argument) = args.next() {
         if argument == "--manifest-path" {
             return args.next().map(str::to_owned);
@@ -350,8 +354,18 @@ fn check_one(
     report.reason_code = seen.reason_code;
     report.checked = seen.checked.into_iter().collect();
     report.diagnostics = seen.own;
-    if target != host {
-        crate::evidence::collect(&log, &seen.scripts, &mut report).map_err(failed)?;
+    // Without the record of stand-in use there is no telling what a pass assumed. A project
+    // error or an earlier reason for no answer still stands, and other targets are unaffected.
+    if target != host
+        && let Err(error) = crate::evidence::collect(&log, &seen.scripts, &mut report)
+        && report.outcome == Outcome::Passed
+    {
+        report.outcome = Outcome::Unchecked;
+        report.reason_code = Some(UncheckedReason::UnreadableEvidence);
+        report.reason = Some(format!(
+            "the record of stand-in use is unreadable: {}: {error}",
+            log.display()
+        ));
     }
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(report)

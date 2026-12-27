@@ -106,7 +106,7 @@ assert_eq!(report.outcome(), Outcome::Passed);
 
 The library needs the path of the installed command, which acts as the stand-ins. `Report` is the same data that `--json` prints, with a `format` number that changes when readers would have to.
 
-JSON format 2 adds `checked`, `stand_ins_by_package` and `reason_code`. The package map groups versions by name. The reason code is null for completed checks. Possible codes are `missing_target`, `toolchain_failure`, `no_workspace_artifact`, `dependency_failure`, `build_script_failure` and `incomplete_build`.
+JSON format 2 adds `checked`, `stand_ins_by_package` and `reason_code`. The package map groups versions by name. The reason code is null for completed checks. Possible codes are `missing_target`, `toolchain_failure`, `no_workspace_artifact`, `dependency_failure`, `build_script_failure`, `incomplete_build` and `unreadable_evidence`.
 
 ## Dependency compatibility
 

@@ -21,6 +21,8 @@ pub enum UncheckedReason {
     DependencyFailure,
     BuildScriptFailure,
     IncompleteBuild,
+    /// The record of which stand-ins ran could not be read.
+    UnreadableEvidence,
 }
 
 /// The answer for one platform.
