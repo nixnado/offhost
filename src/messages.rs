@@ -185,6 +185,19 @@ fn package_name(id: &str) -> String {
     }
 }
 
+/// `text` without terminal colors, which `CARGO_TERM_COLOR=always` or `--color always` add even
+/// when nothing here is a terminal. CI often sets the first.
+pub(crate) fn plain(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let mut kept = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        // A sequence ends at its first letter.
+        let end = part.find(|c: char| c.is_ascii_alphabetic());
+        kept.push_str(end.map_or("", |end| &part[end + 1..]));
+    }
+    kept
+}
+
 /// The first line of cargo's own explanation, with the build script's last words when there are any.
 fn stopped_by(stderr: &str) -> String {
     let error = stderr
@@ -287,6 +300,13 @@ mod tests {
         let mut broken = Seen::default();
         broken.line("{not json", &BTreeSet::new());
         assert_eq!(broken.judge(true, false, "").0, Outcome::Unchecked);
+    }
+
+    #[test]
+    fn colors_are_removed_and_other_text_is_kept() {
+        let colored = "\u{1b}[1m\u{1b}[91merror\u{1b}[0m: a[0] is \u{1b}[38;5;9mred\u{1b}[0m\n";
+        assert_eq!(plain(colored), "error: a[0] is red\n");
+        assert_eq!(plain("cut \u{1b}[1"), "cut ");
     }
 
     #[test]
