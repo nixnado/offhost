@@ -81,6 +81,13 @@ test('action shows why offhost could not start', t => {
     assert.match(result.stdout, /Cargo\.toml/);
     assert.match(result.stderr, /No report/);
     assert.equal(fs.readFileSync(file, 'utf8'), 'outcome=unchecked\n');
+    // Outside a workflow the real reason must still reach the log.
+    const env = {...process.env, INPUT_TARGETS: linux, 'INPUT_WORKING-DIRECTORY': root, RUNNER_TEMP: root};
+    delete env.GITHUB_OUTPUT;
+    const bare = spawnSync(process.execPath, [path.resolve(__dirname, '../../scripts/action.cjs')],
+        {cwd: root, encoding: 'utf8', env});
+    assert.equal(bare.status, 2);
+    assert.match(bare.stderr, /No report/);
 });
 
 test('editor uses workspace trust and shows real Cargo diagnostics', async t => {
