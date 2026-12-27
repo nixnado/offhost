@@ -14,22 +14,11 @@ rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
 cargo offhost --version
 ```
 
-In your project, run `cargo check` for Linux and `cargo offhost --explain` for Windows and macOS. For Windows alone, install just the MSVC target and run `cargo offhost --target x86_64-pc-windows-msvc`.
+In your project, run `cargo check` for Linux and `cargo offhost --explain` for Windows and macOS. For Windows alone, install just the MSVC target and run `cargo offhost --target x86_64-pc-windows-msvc`. To see both outcomes first, [try the fixture](#try-a-passing-and-a-failing-check).
 
-To try both outcomes, run this from the offhost repository root.
+When checking MSVC from Linux, offhost puts `nasm` and `link.exe` first on `PATH` for build scripts. Build scripts for this computer get the real `nasm` back. See [the safety notes](README.md#safety).
 
-```sh
-(
-    cd tests/portability || exit 2
-    cargo fetch --locked || exit 2
-    cargo offhost --locked --offline --features ring,zstd --explain || exit $?
-    status=0
-    cargo offhost --locked --offline --features ring,zstd,broken --short || status=$?
-    echo "Broken example exit code: $status"
-)
-```
-
-Expect the first check to pass and the broken example to exit 1 with separate Windows and macOS type errors. If you get exit 2, check `rustup target list --installed` from the workspace. A toolchain override can change which targets are available.
+Another Linux target, such as `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-gnu`, also gets stand-ins, even if you have a real C toolchain for it. Its `pkg-config` then agrees that every library exists. If plain `cargo check --target …` already works for that target, use it instead.
 
 For a small CI runner, start with one worker. Compare `make bench` results before increasing parallelism. Keep the Cargo output directory private to the job when checking untrusted changes. Run those jobs without secrets in an isolated environment. See [trust boundaries](SECURITY.md#trust-boundaries).
 
@@ -48,7 +37,20 @@ On macOS, follow the [install steps](README.md#install). The defaults are the ot
 
 ## Try a passing and a failing check
 
-From the offhost repository root:
+From the offhost repository root on Linux or macOS:
+
+```sh
+(
+    cd tests/portability || exit 2
+    cargo fetch --locked || exit 2
+    cargo offhost --locked --offline --features ring,zstd --explain || exit $?
+    status=0
+    cargo offhost --locked --offline --features ring,zstd,broken --short || status=$?
+    echo "Broken example exit code: $status"
+)
+```
+
+In PowerShell on Windows:
 
 ```powershell
 Push-Location tests/portability
@@ -59,13 +61,21 @@ $LASTEXITCODE
 Pop-Location
 ```
 
-The first check should report the fixture binary on both targets. The second enables deliberate type errors in [the fixture](tests/portability/src/main.rs). Expect exit 1 and “mismatched types” on a different line for each system. Exit 2 means the demonstration was inconclusive.
+The first check should report the fixture binary on both targets. The second enables deliberate type errors in [the fixture](tests/portability/src/main.rs). Expect exit 1 and “mismatched types” on a different line for each system: line 9 for Linux, 11 for Windows and 13 for macOS. From Linux the short form looks like this.
+
+```text
+src/main.rs:11: error: mismatched types [x86_64-pc-windows-msvc]
+src/main.rs:13: error: mismatched types [aarch64-apple-darwin]
+```
+
+Exit 2 means the demonstration was inconclusive. Check `rustup target list --installed` from the fixture folder, because a toolchain override can change which targets are available.
 
 ## Choose a workflow
 
 | Task | Command | What to look for |
 | --- | --- | --- |
 | Edit a Linux-only module on Windows | `cargo offhost --target x86_64-unknown-linux-gnu --watch --short` | Save a workspace file to trigger another check. Use Ctrl+C to stop. |
+| Edit a Windows-only module on Linux | `cargo offhost --target x86_64-pc-windows-msvc --watch --short` | The same, in the other direction. |
 | Review a workspace change | `cargo offhost -p my-crate --all-targets --explain` | Replace the package name. Check that the expected binaries, examples and tests appear. Enable required features explicitly. |
 | Catch platform-specific lint failures | `cargo offhost clippy --deny-warnings` | Install Clippy first. Project warnings also fail this check. |
 | Check all three systems on one architecture | `cargo offhost --arch arm64 --parallel 2` | Install the [three targets](COMPATIBILITY.md#architecture-presets) first. A missing one is unchecked, not passed. |

@@ -20,6 +20,8 @@ pub const HEADERS: &str = "OFFHOST_HEADERS";
 pub const HOST_CC: &str = "OFFHOST_HOST_CC";
 
 pub(crate) const HOST_PATH: &str = "OFFHOST_HOST_PATH";
+/// Set while the host preprocessor runs, so it cannot start a stand-in again.
+pub(crate) const PREPROCESSING: &str = "OFFHOST_PREPROCESSING";
 pub(crate) const OPENSSL: &str = "openssl 3.0";
 const EMPTY_ARCHIVE: &[u8] = b"!<arch>\n";
 
@@ -173,32 +175,34 @@ fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| known.contains(&extension))
 }
 
-/// `-o path`, `-opath`, `/Fopath`, `/fo path` and their dash forms.
+/// `-o path`, `-opath`, `/Fopath`, `/fo path` and their dash forms. The last one counts, as it
+/// does for the real tools.
 fn output(args: &[OsString]) -> Option<PathBuf> {
+    let mut found = None;
     let mut args = args.iter();
     while let Some(argument) = args.next() {
         let Some(text) = argument.to_str() else {
             continue;
         };
         if matches!(text, "-o" | "/fo" | "-fo" | "/FO" | "/Fo" | "-Fo") {
-            return args.next().map(PathBuf::from);
+            found = args.next().map(PathBuf::from).or(found);
+            continue;
         }
         for prefix in ["/Fo", "-Fo", "/fo", "-fo"] {
             // `-fomit-frame-pointer` and `-force_load` are not outputs: a path is.
             if let Some(path) = text.strip_prefix(prefix)
                 && (prefix.contains('F') || Path::new(path).extension().is_some())
             {
-                return Some(PathBuf::from(path.trim_start_matches(':')));
+                found = Some(PathBuf::from(path.trim_start_matches(':')));
             }
         }
-        if let Some(path) = text.strip_prefix("-o") {
-            let is_path = path.contains(['/', '\\', '.']);
-            if is_path {
-                return Some(PathBuf::from(path));
-            }
+        if let Some(path) = text.strip_prefix("-o")
+            && path.contains(['/', '\\', '.'])
+        {
+            found = Some(PathBuf::from(path));
         }
     }
-    None
+    found
 }
 
 fn archive(args: &[OsString]) -> Option<PathBuf> {
@@ -279,8 +283,7 @@ fn openssl_probe(args: &[OsString]) -> bool {
 
 /// Expand macros with the host compiler when available.
 fn preprocess(args: &[OsString]) -> io::Result<i32> {
-    const ACTIVE: &str = "OFFHOST_PREPROCESSING";
-    if std::env::var_os(ACTIVE).is_some() {
+    if std::env::var_os(PREPROCESSING).is_some() {
         return Err(io::Error::other("recursive offhost preprocessor"));
     }
     let simulated = std::env::var_os(HEADERS).is_some_and(|h| uses_headers(args, Path::new(&h)));
@@ -291,7 +294,7 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
     let default = if cfg!(windows) { "clang" } else { "cc" };
     let host = std::env::var_os(HOST_CC).unwrap_or_else(|| default.into());
     let expanded = Command::new(host)
-        .env(ACTIVE, "1")
+        .env(PREPROCESSING, "1")
         .arg("-E")
         .args(portable(args))
         .stdin(Stdio::null())
@@ -355,21 +358,31 @@ fn pkg_config(args: &[OsString]) -> io::Result<i32> {
         .filter(|argument| !argument.starts_with("--"))
         .flat_map(|argument| argument.split_whitespace())
         .collect();
-    let mut lowest = None;
-    for (at, word) in words.iter().enumerate() {
-        if matches!(*word, ">=" | "=" | ">") {
-            lowest = words.get(at + 1).copied();
-        }
-    }
     if let Some(library) = words.first() {
         note(&format!("pkg-config {library}"))?;
     }
     if args.iter().any(|argument| argument == "--modversion") {
-        println!("{}", lowest.unwrap_or("99.0.0"));
+        println!("{}", version(&words));
     } else {
         println!();
     }
     Ok(0)
+}
+
+/// The version that meets the last lower bound asked for. A longer version sorts after its
+/// prefix, so `1.0.1` meets `> 1.0`.
+fn version(words: &[&str]) -> String {
+    let mut found = None;
+    for (at, word) in words.iter().enumerate() {
+        if let Some(bound) = words.get(at + 1) {
+            match *word {
+                ">=" | "=" => found = Some((*bound).to_owned()),
+                ">" => found = Some(format!("{bound}.1")),
+                _ => {}
+            }
+        }
+    }
+    found.unwrap_or_else(|| "99.0.0".to_owned())
 }
 
 #[cfg(test)]
@@ -397,6 +410,17 @@ mod tests {
         assert_eq!(found(&["/fo", "a.res"]).as_deref(), Some("a.res"));
         assert_eq!(found(&["-fomit-frame-pointer", "a.c"]), None);
         assert_eq!(found(&["-force", "-c", "a.c"]), None);
+        assert_eq!(found(&["-o", "a.o", "-o", "b.o"]).as_deref(), Some("b.o"));
+        assert_eq!(found(&["-Foa.obj", "-Fob.obj"]).as_deref(), Some("b.obj"));
+    }
+
+    #[test]
+    fn pkg_config_versions_meet_the_bound_asked_for() {
+        assert_eq!(version(&["foo", ">=", "1.2"]), "1.2");
+        assert_eq!(version(&["foo", ">", "1.0"]), "1.0.1");
+        assert_eq!(version(&["foo", ">=", "1.0", "foo", "<", "2.0"]), "1.0");
+        assert_eq!(version(&["foo"]), "99.0.0");
+        assert_eq!(version(&["foo", ">"]), "99.0.0");
     }
 
     #[test]

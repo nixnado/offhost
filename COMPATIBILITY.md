@@ -1,6 +1,6 @@
 # Dependency compatibility
 
-This snapshot covers the unreleased working tree on x86-64 Windows MSVC with Rust 1.100.1. It records what the fixtures exercised. A cross-check covers Rust type checking only.
+This snapshot covers the unreleased working tree on x86-64 Windows MSVC with Rust 1.100.1, with Linux results added where marked. It records what the fixtures exercised. A cross-check covers Rust type checking only.
 
 ## Architecture presets
 
@@ -28,7 +28,17 @@ The offhost workspace passed this six-target Rust check from Windows. This is se
 
 The last row is a negative control. Each compiler must reject the corresponding assignment in [main.rs](tests/portability/src/main.rs). The [fixture lockfile](tests/portability/Cargo.lock) fixes the dependency graph.
 
-Native Linux and macOS results and checks originating on those systems are pending for this snapshot. The [CI comparison](https://github.com/nixnado/offhost/actions/workflows/ci.yml) requires all three hosts, matching fixtures and matching Rust versions.
+### From Linux
+
+On x86-64 Linux GNU with Rust 1.100.1, `make differential` at revision d926e27 gave the results below.
+
+| Fixture | Linux x64 native build | Windows x64 MSVC from Linux | Apple silicon macOS from Linux |
+| --- | --- | --- | --- |
+| ring 0.17.14 | Built and linked | Passed | Passed |
+| zstd 0.13.6 | Built and linked | Passed | Passed |
+| Both with `broken` enabled | E0308 on line 9 | E0308 on line 11 | E0308 on line 13 |
+
+These lines match the Windows snapshot above. Native macOS results and checks originating on macOS are pending. The [CI comparison](https://github.com/nixnado/offhost/actions/workflows/ci.yml) requires all three hosts, matching fixtures and matching Rust versions.
 
 ## Published crate checks
 
@@ -40,6 +50,8 @@ These [smoke tests](tests/cli/real_crates.rs) create temporary projects. The ver
 | `aws-lc-rs = "1"`, `ring = "0.17"`, `zstd = "0.13"`, `libgit2-sys = "0.18"` together | Passed |
 | `libz-sys = "1"`, defaults off, `zlib-ng` enabled | Passed |
 | `gtk = "0.18"` | Passed with simulated package discovery |
+
+On x86-64 Linux GNU the same tests target Windows MSVC instead. The OpenSSL, cryptography and compression, CMake and `embed-resource` cases passed there with the host `cc` available.
 
 The `embed-resource = "3"` test targets Windows from another system. It is excluded on Windows, just as the GTK test is excluded on Linux. These smoke tests do not check macOS as a destination.
 

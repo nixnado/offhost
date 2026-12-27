@@ -48,6 +48,8 @@ Other options go to `cargo check`. Offhost reserves `--target`, `--target-dir`, 
 
 `--parallel` accepts 1 to 3 and defaults to 1. Free workers pick up the next target immediately. Overlapping targets run once per invocation in order of first appearance in the report. Parallel checks share available CPUs by default. Explicit Cargo job settings can increase resource use.
 
+Each target has its own build folder under `target/offhost`, so host build scripts and procedural macros are compiled once per target. The first check of a target therefore takes longer than later ones. On one Linux machine the fixture took 7.6 seconds the first time and 0.1 seconds after that. Plan disk space for each target you check.
+
 Use `--arch x86_64` or `--arch arm64` to check all three systems for that architecture, including a matching host. Repeat the flag for both architectures. See [setup and target names](COMPATIBILITY.md#architecture-presets).
 
 `--watch` checks immediately and scans the workspace every second for changes in file size or modification time. It skips symlinks, Windows directory reparse points (including junctions), Git metadata, directories named `target` and the configured Cargo target directory. Dependencies outside the workspace are outside its scope. Stop with Ctrl-C. Use a single run for JSON.
@@ -62,7 +64,7 @@ The Rust code of the packages you chose compiles for that platform, with the fea
 
 - the C code compiles or the program links;
 - the program runs, or its tests pass;
-- an installed library has the version your crate needs. OpenSSL is assumed to be 3.0, and `pkg-config` agrees to whatever version is asked for.
+- an installed library has the version your crate needs. OpenSSL is assumed to be 3.0. `pkg-config` agrees to whatever version is asked for and answers empty flags and variables.
 
 Cargo must report at least one workspace artifact other than a build script. Procedural macros count only when the target is this computer's own, because Cargo builds them for the host. Cached artifacts count. If Cargo skips every target because required features are missing, the result is `Unchecked`. With a mix of enabled and skipped targets, use `--explain` to see which targets Cargo reported. Build scripts can select different Rust code when given simulated headers or libraries.
 

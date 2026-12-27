@@ -132,6 +132,11 @@ fn place(program: &Path, file: &Path) -> Result<(), Error> {
     if fs::read_link(file).is_ok_and(|dest| dest == program) {
         return Ok(());
     }
+    // Rewriting an executable on every run costs disk writes and virus scans on Windows.
+    #[cfg(not(unix))]
+    if same_content(program, file) {
+        return Ok(());
+    }
     match fs::remove_file(file) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
         _ => {}
@@ -141,6 +146,17 @@ fn place(program: &Path, file: &Path) -> Result<(), Error> {
     #[cfg(not(unix))]
     let placed = fs::copy(program, file).map(|_| ());
     placed.map_err(failed)
+}
+
+/// Whether `copy` is already a byte-for-byte copy of `program`, and not a link.
+#[cfg_attr(unix, allow(dead_code))]
+fn same_content(program: &Path, copy: &Path) -> bool {
+    let (Ok(source), Ok(placed)) = (fs::metadata(program), fs::symlink_metadata(copy)) else {
+        return false;
+    };
+    placed.is_file()
+        && source.len() == placed.len()
+        && fs::read(program).is_ok_and(|bytes| fs::read(copy).is_ok_and(|now| now == bytes))
 }
 
 /// Headers and libraries that say OpenSSL 3.0 is installed. Its Rust bindings only read the
@@ -180,4 +196,24 @@ fn openssl(headers: &Path, libraries: &Path) -> Result<(), Error> {
             .map_err(failed)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_identical_copy_is_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("program");
+        let copy = folder.path().join("copy");
+        fs::write(&program, b"new build").unwrap();
+        assert!(!same_content(&program, &copy), "missing copy");
+        fs::write(&copy, b"old build").unwrap();
+        assert!(!same_content(&program, &copy), "same size, other bytes");
+        fs::write(&copy, b"older").unwrap();
+        assert!(!same_content(&program, &copy), "other size");
+        fs::copy(&program, &copy).unwrap();
+        assert!(same_content(&program, &copy));
+    }
 }

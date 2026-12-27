@@ -46,6 +46,33 @@ fn main() {
 }
 
 #[test]
+fn offhost_variables_from_the_callers_environment_are_ignored() {
+    let project = Project::new("", "");
+    project.write(
+        "app/build.rs",
+        r#"
+fn main() {
+    println!("cargo:rerun-if-env-changed=OFFHOST_PREPROCESSING");
+    let cc = std::env::var_os(format!("CC_{}", std::env::var("TARGET").unwrap().replace('-', "_"))).unwrap();
+    let out = std::process::Command::new(cc)
+        .env("OFFHOST_HOST_CC", "missing-offhost-test-compiler")
+        .args(["-E", "detect_compiler_family.c"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+"#,
+    );
+    let target = other_systems()[0];
+    let control = project.offhost_with(&["--target", target], &[]);
+    assert_eq!(control.code, 0, "{}", control.text);
+    let inherited = [
+        ("OFFHOST_PREPROCESSING", "1"),
+        ("OFFHOST_HOST_PATH", "/nowhere"),
+    ];
+    let run = project.offhost_with(&["--target", target], &inherited);
+    assert_eq!(run.code, 0, "{}", run.text);
+}
+
+#[test]
 fn a_nested_preprocessor_stops_before_starting_another_compiler() {
     let dir = tempfile::tempdir().unwrap();
     let cc = dir
@@ -493,6 +520,44 @@ fn explain_lists_only_active_native_dependencies() {
     assert_eq!(run.target(0)["stand_ins"], serde_json::json!([]));
 }
 
+#[test]
+fn installed_libraries_and_cmake_are_simulated_only_for_the_target() {
+    let project = Project::new("found = { path = \"../found\" }", "");
+    project.package("found", "", "");
+    project.write(
+        "found/build.rs",
+        r#"
+use std::{env, process::Command};
+fn main() {
+    let under = |name: &str| env::var(name).unwrap().replace('-', "_");
+    let (target, host) = (under("TARGET"), under("HOST"));
+    assert!(env::var_os(format!("PKG_CONFIG_{host}")).is_none(), "host pkg-config changed");
+    let tool = |name: &str| env::var(format!("{name}_{target}")).expect("no tool for the target");
+    let run = |name: &str, args: &[&str]| {
+        let out = Command::new(tool(name)).args(args).output().unwrap();
+        assert!(out.status.success(), "{name} {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(run("PKG_CONFIG", &["--modversion", "libfoo >= 1.2"]), "1.2");
+    assert_eq!(run("PKG_CONFIG", &["--modversion", "libfoo > 1.0"]), "1.0.1");
+    assert_eq!(run("PKG_CONFIG", &["--libs", "--cflags", "libfoo"]), "");
+    assert!(run("CMAKE", &["--version"]).starts_with("cmake version 3."));
+    run("CMAKE", &["-S", ".", "-B", "build"]);
+}
+"#,
+    );
+    for target in other_systems() {
+        let plain = project.cargo(&["check", "--offline", "--target", target]);
+        assert!(!plain.status.success(), "the control needs no stand-ins");
+        let run = project.offhost(&["--offline", "--target", target]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        assert_eq!(
+            run.target(0)["stand_ins_by_package"]["found"],
+            serde_json::json!(["cmake", "pkg-config libfoo"])
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unexpected_programs_cannot_enter_the_host_search_path() {
@@ -606,6 +671,13 @@ fn architecture_presets_include_all_systems_even_when_a_target_is_missing() {
     assert_eq!(run.target(4)["target"], "aarch64-pc-windows-msvc");
     assert_eq!(run.target(5)["target"], "aarch64-apple-darwin");
     assert_eq!(project.offhost(&["--arch", "invalid"]).code, 2);
+    // The attached forms select the same targets.
+    let attached = project.offhost(&["--arch=x86_64", "--arch=arm64", "--parallel=2"]);
+    assert_eq!(attached.code, 1, "{}", attached.text);
+    for at in 0..6 {
+        assert_eq!(attached.target(at)["target"], run.target(at)["target"]);
+    }
+    assert_eq!(project.offhost(&["--parallel=4"]).code, 2);
 }
 
 #[test]
@@ -647,7 +719,9 @@ fn watch_recovers_after_an_edit_and_reports_editor_locations() {
         sync::mpsc,
         time::Duration,
     };
-    let project = Project::new("", "");
+    // A module folder named `target` is source, not build output.
+    let project = Project::new("", "mod target;");
+    project.write("app/src/target/mod.rs", "");
     let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-offhost"))
         .current_dir(project.path("app"))
         .env_remove("CARGO_TARGET_DIR")
@@ -685,9 +759,9 @@ fn watch_recovers_after_an_edit_and_reports_editor_locations() {
         false
     };
     let initial = wait(": compiles");
-    project.write("app/src/lib.rs", "pub const BAD:u8=false;");
-    let failed = initial && wait("src/lib.rs:1: error:");
-    project.write("app/src/lib.rs", "pub const GOOD:u8=42;");
+    project.write("app/src/target/mod.rs", "pub const BAD:u8=false;");
+    let failed = initial && wait("src/target/mod.rs:1: error:");
+    project.write("app/src/target/mod.rs", "pub const GOOD:u8=42;");
     let recovered = failed && wait(": compiles");
     let _ = child.kill();
     child.wait().unwrap();

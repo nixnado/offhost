@@ -61,7 +61,16 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
     args.next_if(|argument| argument == "offhost");
     request.clippy = args.next_if(|a| a == "clippy").is_some();
     while let Some(argument) = args.next() {
-        match argument.to_str() {
+        // Options that take a value accept it attached with `=` as well, as Cargo's do.
+        let text = argument.to_str();
+        let (name, mut inline) = match text.and_then(|text| text.split_once('=')) {
+            Some((name @ ("--target" | "--arch" | "--parallel"), value)) => {
+                (Some(name), Some(OsString::from(value)))
+            }
+            _ => (text, None),
+        };
+        let mut value = || inline.take().or_else(|| args.next());
+        match name {
             Some("-h" | "--help") => {
                 print!("{HELP}");
                 return Ok(0);
@@ -74,7 +83,7 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
             Some("--short") => short = true,
             Some("--clippy") => request.clippy = true,
             Some("--arch") => {
-                let arch = match args.next().as_deref().and_then(|a| a.to_str()) {
+                let arch = match value().as_deref().and_then(|a| a.to_str()) {
                     Some("arm64" | "aarch64") => "aarch64",
                     Some("x86_64") => "x86_64",
                     _ => return Err("--arch expects arm64 or x86_64".into()),
@@ -84,8 +93,7 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
                 }
             }
             Some("--parallel") => {
-                request.parallel = args
-                    .next()
+                request.parallel = value()
                     .and_then(|n| n.to_str()?.parse().ok())
                     .ok_or("--parallel expects 1, 2 or 3")?
             }
@@ -93,13 +101,8 @@ fn command(args: Vec<OsString>) -> Result<u8, String> {
             Some("--json") => json = true,
             Some("--deny-warnings") => request.deny_warnings = true,
             Some("--target") => {
-                let target = args.next().ok_or("--target needs a triple")?;
+                let target = value().ok_or("--target needs a triple")?;
                 request.targets.push(triple(&target)?);
-            }
-            Some(text) if text.starts_with("--target=") => {
-                request
-                    .targets
-                    .push(triple(text["--target=".len()..].as_ref())?);
             }
             _ => request.cargo_args.push(argument),
         }

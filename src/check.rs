@@ -311,6 +311,9 @@ fn check_one(
         .env("CARGO_TARGET_DIR", &folder)
         // Newer cargo can keep intermediate files elsewhere, where a real build would find them.
         .env("CARGO_BUILD_BUILD_DIR", &folder)
+        // These describe one stand-in call. Set by a caller, they would change every one.
+        .env_remove(crate::standin::PREPROCESSING)
+        .env_remove(crate::standin::HOST_PATH)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -326,23 +329,10 @@ fn check_one(
     }
     let start = |error| Error::Rust(format!("cargo did not start: {error}"));
     let mut child = command.spawn().map_err(start)?;
-    let errors = child.stderr.take().map(|mut stream| {
-        thread::spawn(move || {
-            // Keep draining the pipe after reaching the diagnostic budget.
-            let mut bytes = Vec::new();
-            let mut chunk = [0; 8192];
-            while let Ok(n) = stream.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&chunk[..n]);
-                if bytes.len() > 128 * 1024 {
-                    bytes.drain(..64 * 1024);
-                }
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    });
+    let errors = child
+        .stderr
+        .take()
+        .map(|stream| thread::spawn(move || head_and_tail(stream)));
     let mut seen = Seen::new(target == host);
     if let Some(output) = child.stdout.take() {
         let mut output = BufReader::new(output);
@@ -367,9 +357,52 @@ fn check_one(
     Ok(report)
 }
 
+/// Kept from each end of Cargo's error output.
+const KEPT: usize = 64 * 1024;
+
+/// The start of `stream`, where Cargo names what stopped it, and its end, where a build
+/// script's last words are. The pipe is drained to the end in any case.
+fn head_and_tail(mut stream: impl Read) -> String {
+    let (mut head, mut tail) = (Vec::new(), Vec::new());
+    let mut skipped = false;
+    let mut chunk = [0; 8192];
+    while let Ok(n) = stream.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let mut bytes = &chunk[..n];
+        let room = KEPT.saturating_sub(head.len()).min(bytes.len());
+        head.extend_from_slice(&bytes[..room]);
+        bytes = &bytes[room..];
+        tail.extend_from_slice(bytes);
+        if tail.len() > 2 * KEPT {
+            tail.drain(..tail.len() - KEPT);
+            skipped = true;
+        }
+    }
+    let mut text = String::from_utf8_lossy(&head).into_owned();
+    if skipped {
+        text.push_str("\n[offhost skipped part of Cargo's output]\n");
+    }
+    text.push_str(&String::from_utf8_lossy(&tail));
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_error_output_keeps_its_first_error_and_its_last_words() {
+        let noise = "   Compiling noisy v1.0.0\n".repeat(20_000);
+        let text = format!("error: first\n{noise}--- stderr\nlast words\n");
+        let kept = head_and_tail(text.as_bytes());
+        assert!(kept.len() < 4 * KEPT, "{}", kept.len());
+        assert!(kept.starts_with("error: first\n"));
+        assert!(kept.contains("skipped part"));
+        assert!(kept.ends_with("--- stderr\nlast words\n"));
+        assert_eq!(head_and_tail("short\n".as_bytes()), "short\n");
+    }
 
     #[test]
     fn default_targets_leave_out_this_computers_system() {

@@ -22,6 +22,13 @@
 
 ### Fixed
 
+* Watch source folders named `target`. Only build output beside a `Cargo.toml` is skipped.
+* Keep the stand-in copies on Windows when they are unchanged, instead of rewriting them on every check.
+* Keep the start and the end of long Cargo error output, so the first error still names what stopped the build.
+* Accept `--arch=<name>` and `--parallel=<n>`, as `--target=<triple>` already was.
+* Use the last output option given to the compiler stand-in, as real compilers do.
+* Answer a strict `pkg-config` lower bound such as `> 1.0` with a version that meets it.
+* Ignore offhost's internal variables when the caller's environment already sets them.
 * Prevent the Windows compiler stand-in from recursively starting itself during preprocessing.
 * Recognize the OpenSSL 3.0 version probe for simulated headers when the host preprocessor is missing.
 * Return an error for unsupported preprocessing requests instead of answering with a compiler name.
