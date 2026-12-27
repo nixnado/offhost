@@ -42,7 +42,7 @@ def main():
     archive = folder / (stem + (".zip" if windows else ".tar.gz"))
     files = {name: binary.read_bytes()}
     for doc in ("LICENSE", "README.md", "USECASES.md", "SECURITY.md", "CHANGELOG.md",
-                "COMPATIBILITY.md", "CONTRIBUTING.md", "INTEGRATIONS.md", "docs/demo.gif",
+                "COMPATIBILITY.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "INTEGRATIONS.md", "docs/demo.gif",
                 "editors/vscode/README.md", ".vscode/tasks.json", "tests/cli/real_crates.rs",
                 "tests/portability/Cargo.toml", "tests/portability/Cargo.lock",
                 "tests/portability/src/main.rs"):

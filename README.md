@@ -21,7 +21,7 @@ If you have a [local binary archive](CONTRIBUTING.md#build-a-local-archive), cho
 
 ## Use
 
-See [use cases](USECASES.md) for a Windows quick start, a working example with native dependencies and guidance on interpreting CI results.
+See [use cases](USECASES.md) for Linux and Windows quick starts, a working example with native dependencies and guidance on interpreting CI results.
 
 ```sh
 cargo offhost                                  # the other two systems
@@ -87,7 +87,7 @@ For macro expansion the stand-in tries `clang` on Windows and `cc` elsewhere. Se
 ## Safety
 
 - Like `cargo check`, offhost runs the build scripts and macros of your project and its dependencies. It adds no protection: use a sandbox for code you do not trust.
-- Everything it builds goes into `target/offhost`, apart from your real builds, because the C libraries in it are empty.
+- Offhost directs Cargo builds to the `offhost` subdirectory of the configured target directory (normally `target/offhost`), apart from your real builds, because the C libraries in it are empty.
 - Most stand-ins use target-specific variables. When checking MSVC from another system, offhost adds `nasm` and `link.exe` to `PATH`. These forward to the original search path for build scripts with matching `HOST` and `TARGET`. Other subprocesses can see the stand-ins. Use trusted build directories and caches.
 
 ## Library
@@ -124,7 +124,7 @@ A missing reference, different Rust compiler, failed positive control, unexpecte
 
 See [Contributing](CONTRIBUTING.md) for setup and Windows commands. Use the [security policy](SECURITY.md) to report sensitive issues.
 
-Install Clippy, rustfmt, Python 3 and the Linux GNU and Windows MSVC targets for `make check`. It runs formatting, Clippy and offline tests. `make test-real` checks published crates and downloads them.
+Install Clippy, rustfmt, Python 3 and the Linux GNU and Windows MSVC targets for `make check`. It runs formatting, Clippy and offline tests. Run `make test-integrations` with Node.js for the GitHub action and VS Code extension. `make test-real` checks published crates and downloads them.
 
 On a reference host with both foreign Rust targets installed, `make differential` collects one host's results under `target/comparison`. Use the default Cargo output location. With all three JSON files from the same revision, run `python3 tests/portability/compare.py compare`.
 

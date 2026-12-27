@@ -70,6 +70,7 @@ impl Project {
             .args(args)
             .current_dir(self.path("app"))
             .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
             .output()
             .unwrap()
     }

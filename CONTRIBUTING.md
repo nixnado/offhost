@@ -1,6 +1,6 @@
 # Contributing to offhost
 
-Start with [what a pass means](README.md#what-a-pass-means) and the [examples](USECASES.md). Report security concerns through [the private reporting process](SECURITY.md).
+Follow the [code of conduct](CODE_OF_CONDUCT.md). Start with [what a pass means](README.md#what-a-pass-means) and the [examples](USECASES.md). Report security concerns through [the private reporting process](SECURITY.md).
 
 ## Set up
 
@@ -11,6 +11,8 @@ rustup component add clippy rustfmt
 rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
 make check
 ```
+
+On Linux and macOS, run `make test-integrations` with Node.js 24 to exercise the GitHub action and VS Code extension. This builds the local CLI and puts it first on PATH for the test process.
 
 On Windows, use PowerShell with Python 3 on your PATH. The script runs from the repository root and stops on errors. Run the tasks separately.
 
@@ -46,3 +48,32 @@ Run `make differential` on x86-64 Windows MSVC, x86-64 Linux GNU and Apple silic
 Collect the three JSON files in `target/comparison` and run `python -B tests/portability/compare.py compare`. CI performs this comparison. A single host can confirm only its own native build and two outgoing checks.
 
 In a pull request, describe the behaviour, commands run, host and target triples, and any unchecked cases. Include a small reproduction for bugs. Do not attach build directories.
+
+## Linux and minimum Rust checks
+
+CI runs the offline suite on Rust 1.98.0, native ARM64 Linux GNU and x86-64 Linux musl. The musl job runs the musl binary on Ubuntu with a GNU host toolchain. It does not test Alpine packaging. To repeat the extra x86-64 checks after setup, run
+
+```sh
+rustup toolchain install 1.98.0 --profile minimal --component clippy --target x86_64-pc-windows-msvc
+cargo +1.98.0 test --locked
+rustup target add x86_64-unknown-linux-musl
+cargo test --locked --target x86_64-unknown-linux-musl
+cargo run --locked --target x86_64-unknown-linux-musl -- --target x86_64-unknown-linux-musl --locked --all-targets
+```
+
+On ARM64 Ubuntu, install the same targets as in setup and run the last two Cargo commands with `aarch64-unknown-linux-gnu` in place of the musl triple.
+
+## Compare performance
+
+Run `make bench` on an idle reference host. Each complete run appends a JSON line to `target/benchmarks.jsonl` with the Git revision when available, Rust version, worker counts and all samples. Local changes can affect results at the same revision. On Linux install GNU time at `/usr/bin/time` for maximum resident set size in KiB. This measures the largest individual process in the check. Concurrent processes can use more memory in total. Missing measurements are null.
+
+The Linux benchmark workflow stores a report for each push to main for up to 90 days. Compare cold times, warm medians and peak RSS on similar runners with the same toolchain. Repeat any apparent regression before attributing it to a change. Cleaning the Cargo target directory removes local history.
+
+## Prepare a release
+
+1. Review the changelog and version in Cargo.toml. Check CI, the compatibility report and dependency advisories for the release revision.
+2. Run the archive workflow manually for a rehearsal. It uploads workflow artifacts only.
+3. Push a reviewed tag matching the package version, for example `v0.1.0`. Restrict creation and updates of release tags to maintainers in repository settings.
+4. The workflow tests and packages the three hosts, checks the tag and checksums, attests the files and creates a draft GitHub release. Inspect the assets and edit the generated notes before publishing manually. This workflow never publishes to crates.io.
+
+Verify a downloaded archive with `gh attestation verify <archive> --repo nixnado/offhost` and the checksum command above. Check the reported workflow and revision against the intended release.

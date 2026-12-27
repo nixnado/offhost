@@ -4,6 +4,35 @@ Use offhost when you need to check a Rust branch that your computer normally ski
 
 If plain `cargo check --target …` already reaches your code, keep using it. For linking, native library versions, generated bindings, tests and runtime behaviour, use a real build on each supported system.
 
+## Start on Linux
+
+From a trusted checkout with Rust 1.98 or newer, a host C compiler and a linker, install the CLI and the two default targets.
+
+```sh
+cargo install --path . --locked
+rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
+cargo offhost --version
+```
+
+In your project, run `cargo check` for Linux and `cargo offhost --explain` for Windows and macOS. For Windows alone, install just the MSVC target and run `cargo offhost --target x86_64-pc-windows-msvc`.
+
+To try both outcomes, run this from the offhost repository root.
+
+```sh
+(
+    cd tests/portability || exit 2
+    cargo fetch --locked || exit 2
+    cargo offhost --locked --offline --features ring,zstd --explain || exit $?
+    status=0
+    cargo offhost --locked --offline --features ring,zstd,broken --short || status=$?
+    echo "Broken example exit code: $status"
+)
+```
+
+Expect the first check to pass and the broken example to exit 1 with separate Windows and macOS type errors. If you get exit 2, check `rustup target list --installed` from the workspace. A toolchain override can change which targets are available.
+
+For a small CI runner, start with one worker. Compare `make bench` results before increasing parallelism. Keep the Cargo output directory private to the job when checking untrusted changes. Run those jobs without secrets in an isolated environment. See [trust boundaries](SECURITY.md#trust-boundaries).
+
 ## Start on Windows
 
 From a trusted checkout of offhost in PowerShell, with Rust 1.98 or newer and a working host Rust toolchain:
@@ -15,7 +44,7 @@ rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
 
 In your own Cargo workspace, run `cargo offhost --explain`. On Windows the defaults are x86-64 Linux GNU and Apple silicon macOS. Check Windows separately with `cargo check`. If you only ship to Linux, install just the Linux target and pass `--target x86_64-unknown-linux-gnu`.
 
-On Linux or macOS, follow the [install steps](README.md#install). The defaults are the other two systems.
+On macOS, follow the [install steps](README.md#install). The defaults are the other two systems.
 
 ## Try a passing and a failing check
 

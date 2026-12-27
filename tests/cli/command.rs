@@ -246,6 +246,25 @@ fn a_real_build_never_sees_the_stand_ins_output() {
 }
 
 #[test]
+fn custom_cargo_directories_keep_real_intermediates_separate() {
+    let project = Project::new("native = { path = \"../native\" }", "");
+    native(&project);
+    project.write(
+        "app/.cargo/config.toml",
+        "[build]\ntarget-dir = 'output files'\nbuild-dir = 'intermediates'\n",
+    );
+    let target = other_systems()[0];
+    let run = project.offhost(&["--offline", "--target", target]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(project.path("app/output files/offhost").is_dir());
+    assert!(!project.path("app/intermediates").exists());
+
+    let plain = project.cargo(&["check", "--offline", "--target", target]);
+    assert!(!plain.status.success());
+    assert!(project.path("app/intermediates").is_dir());
+}
+
+#[test]
 fn a_build_script_can_build_a_windows_program() {
     if cfg!(windows) {
         return;

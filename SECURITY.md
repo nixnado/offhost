@@ -14,3 +14,14 @@ The project is experimental. Please identify whether the issue affects the curre
 * Use a trusted Rust toolchain, host compiler, executable search path and Cargo cache. Do not share writable build directories between unrelated users or trust levels.
 * Keep the offhost output directory separate from production builds. Its native libraries are placeholders. Report any case where a real build uses them, a host tool is unexpectedly replaced, or an incomplete check is reported as passing.
 * Treat JSON reports and diagnostic logs as project data. Review them before sharing.
+
+## Dependency maintenance
+
+Dependabot checks the root crate, portability fixture and GitHub Actions weekly. CI checks both lockfiles against RustSec daily and when lockfiles change. Review failures in the Dependency advisories workflow. To repeat locally with cargo-audit installed, run
+
+```sh
+cargo audit
+cargo audit --file tests/portability/Cargo.lock
+```
+
+Review updates to pinned fixture dependencies against the compatibility matrix and update the documented versions together. Advisory checks cover known reports in the database.

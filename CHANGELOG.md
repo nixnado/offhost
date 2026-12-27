@@ -4,6 +4,8 @@
 
 ### Added
 
+* Test the minimum Rust version, native ARM64 Linux and x86-64 musl in CI.
+* Track benchmark samples and Linux memory use, monitor dependencies and prepare attested draft releases.
 * Check all three operating systems for ARM64 or x86-64 with repeatable `--arch` options.
 * Run checks through a repository-local GitHub Action or the VS Code extension.
 * Export the three-host comparison as JSON alongside the Markdown table.

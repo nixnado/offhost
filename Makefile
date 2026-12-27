@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help build test test-real fmt lint check install clean differential bench
+.PHONY: help build test test-integrations test-real fmt lint check install clean differential bench
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-10s %s\n", $$1, $$2}'
@@ -10,6 +10,10 @@ build: ## Build the command and library
 
 test: ## Run the offline tests (needs the Linux and Windows targets installed)
 	cargo test --locked
+
+test-integrations: ## Test the GitHub action and VS Code extension with Node.js
+	cargo build --locked --bin cargo-offhost --target-dir target
+	PATH="$(CURDIR)/target/debug:$$PATH" node --test tests/integrations/offhost.test.cjs
 
 test-real: ## Check published crates that need C code (downloads them)
 	cargo test --locked --test cli -- --ignored
