@@ -1,6 +1,6 @@
 # Dependency compatibility
 
-This snapshot covers the unreleased working tree on x86-64 Windows MSVC with Rust 1.100.1, with Linux results added where marked. It records what the fixtures exercised. A cross-check covers Rust type checking only.
+This snapshot covers the unreleased working tree on x86-64 Windows MSVC with Rust 1.100.1, with Linux and macOS results added where marked. It records what the fixtures exercised. A cross-check covers Rust type checking only.
 
 ## Architecture presets
 
@@ -38,7 +38,17 @@ On x86-64 Linux GNU with Rust 1.100.1, `make differential` at revision d926e27 g
 | zstd 0.13.6 | Built and linked | Passed | Passed |
 | Both with `broken` enabled | E0308 on line 9 | E0308 on line 11 | E0308 on line 13 |
 
-These lines match the Windows snapshot above. Native macOS results and checks originating on macOS are pending. The [CI comparison](https://github.com/nixnado/offhost/actions/workflows/ci.yml) requires all three hosts, matching fixtures and matching Rust versions.
+### From macOS
+
+On Apple silicon macOS with Rust 1.100.0, `make differential` gave the results below.
+
+| Fixture | Apple silicon macOS native build | Linux x64 GNU from macOS | Windows x64 MSVC from macOS |
+| --- | --- | --- | --- |
+| ring 0.17.14 | Built and linked | Passed | Passed |
+| zstd 0.13.6 | Built and linked | Passed | Passed |
+| Both with `broken` enabled | E0308 on line 13 | E0308 on line 9 | E0308 on line 11 |
+
+The lines match across all three hosts. The macOS run used a different Rust version, so these snapshots do not replace the strict comparison. The [CI comparison](https://github.com/nixnado/offhost/actions/workflows/ci.yml) requires all three hosts, matching fixtures and matching Rust versions.
 
 ## Published crate checks
 
@@ -53,6 +63,8 @@ These [smoke tests](tests/cli/real_crates.rs) create temporary projects. The ver
 
 On x86-64 Linux GNU the same tests target Windows MSVC instead. The OpenSSL, cryptography and compression, CMake and `embed-resource` cases passed there with the host `cc` available.
 
-The `embed-resource = "3"` test targets Windows from another system. It is excluded on Windows, just as the GTK test is excluded on Linux. These smoke tests do not check macOS as a destination.
+From Apple silicon macOS, every case in the table passed for both Linux GNU and Windows MSVC, except `gtk`, which is checked for Linux GNU only. The `embed-resource` and `winresource` cases passed for Windows MSVC.
+
+The `embed-resource = "3"` and `winresource = "0.1"` test targets Windows from another system. The test is excluded on Windows, just as the GTK test is excluded on Linux. These smoke tests do not check macOS as a destination.
 
 See [Contributing](CONTRIBUTING.md) to repeat the comparison. Treat an unchecked result as missing evidence. Always build and run on the destination before shipping.
