@@ -1,6 +1,6 @@
 [package]
 name = "offhost"
-version = "0.1.0"
+version = "0.1.1"
 description = "Type-check Rust for other platforms from one computer, without a C toolchain for them"
 edition = "2024"
 rust-version = "1.98"
