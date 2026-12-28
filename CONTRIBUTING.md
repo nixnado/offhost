@@ -47,7 +47,7 @@ Compare `Get-FileHash -Algorithm SHA256 <archive>` with the trusted checksum on 
 
 Run `make differential` on x86-64 Windows MSVC, x86-64 Linux GNU and Apple silicon macOS. Without Make, run `cargo build --locked` followed by `python -B tests/portability/compare.py`. Use the default Cargo output directory and the same revision and Rust version on all three hosts.
 
-Collect the three JSON files in `target/comparison` and run `python -B tests/portability/compare.py compare`. CI performs this comparison. A single host can confirm only its own native build and two outgoing checks.
+Collect the three JSON files in `target/comparison` and run `python -B tests/portability/compare.py compare`. The macOS and compatibility workflow performs this comparison. It is separate from CI because GitHub can cancel a macOS job that waits too long for a runner. If that happens, rerun the failed jobs. A cancelled job is a missing answer, not a pass. A single host can confirm only its own native build and two outgoing checks.
 
 In a pull request, describe the behaviour, commands run, host and target triples, and any unchecked cases. Include a small reproduction for bugs. Do not attach build directories.
 
@@ -73,7 +73,7 @@ The Linux benchmark workflow stores a report for each push to main for up to 90 
 
 ## Prepare a release
 
-1. Review the changelog and version in Cargo.toml. Check CI, the compatibility report and dependency advisories for the release revision.
+1. Review the changelog and version in Cargo.toml. Check CI, the macOS and compatibility workflow, and dependency advisories for the release revision.
 2. Run the archive workflow manually for a rehearsal. It uploads workflow artifacts only.
 3. Run `cargo publish --dry-run --locked` on the release revision, then `cargo publish --locked`. A published version cannot be replaced, only yanked.
 4. Push a reviewed tag matching the package version, for example `v0.1.0`. Restrict creation and updates of release tags to maintainers in repository settings.

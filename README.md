@@ -4,6 +4,34 @@
 
 `cargo check --target x86_64-pc-windows-msvc` can stop before it reaches your code when a dependency needs a Windows C compiler. Offhost gives supported build scripts stand-in tools that create placeholder files. This lets Rust check the selected targets. You still need a working host toolchain to build scripts and procedural macros.
 
+## Before and after
+
+The [fixture](tests/portability/src/main.rs) in this repository depends on `ring` and has a type error that only Windows compiles. From a Mac, Cargo stops at `ring` and never reaches the error (output shortened):
+
+```console
+$ cargo check --target x86_64-pc-windows-msvc --features ring,broken
+fatal error: 'assert.h' file not found
+error: failed to run custom build command for `ring v0.17.14`
+```
+
+Offhost gets past `ring` and finds it:
+
+```console
+$ cargo offhost --target x86_64-pc-windows-msvc --features ring,broken
+error[E0308]: mismatched types
+  --> src/main.rs:11:18
+   |
+11 |     let _: u32 = "windows";
+   |            ---   ^^^^^^^^^ expected `u32`, found `&str`
+   |            |
+   |            expected due to this
+
+x86_64-pc-windows-msvc: does not pass, 1 error, 0 warnings (4.8s)
+  stand-ins: C archiver, C compiler
+```
+
+The same check from Windows, for the other two systems:
+
 ![Windows terminal showing Linux and macOS type errors with the broken feature, followed by passing checks without it](docs/demo.gif)
 
 [Try the demo](USECASES.md#try-a-passing-and-a-failing-check) · [Compatibility](COMPATIBILITY.md) · [Changelog](CHANGELOG.md)
@@ -86,6 +114,19 @@ Crates that generate Rust from the platform's C headers with `bindgen`, or downl
 
 For macro expansion the stand-in tries `clang` on Windows and `cc` elsewhere. Set `OFFHOST_HOST_CC` to the full path of a trusted host compiler that accepts `-E` to override this. If the compiler is missing, offhost can answer compiler family probes and the known `openssl-sys` version probe for its simulated headers. It cannot expand arbitrary headers on its own. Resource scripts (`.rc`) are passed on unexpanded, because the resource compiler stand-in does not read them, so mistakes in them and missing headers are not found.
 
+## How it compares
+
+Offhost answers one question: does the Rust code compile there? If you need more than that, use a tool with a real toolchain.
+
+| Tool | Use it when |
+| --- | --- |
+| `cargo check --target` | Your dependencies need no C compiler for the target. Try it first. |
+| [cargo-xwin](https://github.com/rust-cross/cargo-xwin) | You need real Windows MSVC builds. It uses Clang and downloads Microsoft's CRT and SDK under Microsoft's license. |
+| [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) | You need real builds, with Zig as the C compiler and linker. macOS targets may need Apple's SDK. |
+| [cross](https://github.com/cross-rs/cross) | You need to build or test for another target, and can run Docker or Podman. |
+| [cargo-hack](https://github.com/taiki-e/cargo-hack) | You want to check many feature combinations. |
+| CI on each system | You need to know that it links, runs and passes its tests. |
+
 ## Safety
 
 - Like `cargo check`, offhost runs the build scripts and macros of your project and its dependencies. It adds no protection: use a sandbox for code you do not trust.
@@ -112,7 +153,9 @@ JSON format 2 adds `checked`, `stand_ins_by_package` and `reason_code`. The pack
 
 See the [tested versions and results](COMPATIBILITY.md) for the Windows snapshot, including the published crate checks.
 
-Open the **compatibility** job summary in [CI](https://github.com/nixnado/offhost/actions/workflows/ci.yml) for the matrix associated with a revision. Each row compares a native Cargo build with offhost checks from both other systems. The [fixture](tests/portability/Cargo.toml) pins the dependencies and uses the same lockfile on all hosts.
+If a crate you depend on gives no answer, [report it](https://github.com/nixnado/offhost/issues/new?template=compatibility.md) with its version and the output of `cargo offhost --explain`. Those reports decide which stand-ins come next.
+
+Open the **compatibility** job summary in the [macOS and compatibility workflow](https://github.com/nixnado/offhost/actions/workflows/macos.yml) for the matrix associated with a revision. Each row compares a native Cargo build with offhost checks from both other systems. The [fixture](tests/portability/Cargo.toml) pins the dependencies and uses the same lockfile on all hosts.
 
 | Case | Expected native result on Apple silicon macOS, x86-64 Linux GNU and Windows MSVC |
 | --- | --- |

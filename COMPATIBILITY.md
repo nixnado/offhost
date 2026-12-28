@@ -52,7 +52,7 @@ On Apple silicon macOS with Rust 1.100.0, `make differential` gave the results b
 | zstd 0.13.6 | Built and linked | Passed | Passed |
 | Both with `broken` enabled | E0308 on line 13 | E0308 on line 9 | E0308 on line 11 |
 
-The lines match across all three hosts. The macOS run used a different Rust version, so these snapshots do not replace the strict comparison. The [CI comparison](https://github.com/nixnado/offhost/actions/workflows/ci.yml) requires all three hosts, matching fixtures and matching Rust versions.
+The lines match across all three hosts. The macOS run used a different Rust version, so these snapshots do not replace the strict comparison. The [CI comparison](https://github.com/nixnado/offhost/actions/workflows/macos.yml) requires all three hosts, matching fixtures and matching Rust versions.
 
 ## Published crate checks
 
