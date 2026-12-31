@@ -90,8 +90,7 @@ test('action shows why offhost could not start', t => {
     assert.match(bare.stderr, /No report/);
 });
 
-test('editor uses workspace trust and shows real Cargo diagnostics', async t => {
-    const root = fixture(t);
+function editor(root) {
     const commands = {}, files = new Map(), lines = [];
     const api = {
         workspace: {isTrusted: false, workspaceFolders: [{uri: {fsPath: root}, name: 'probe'}],
@@ -104,6 +103,12 @@ test('editor uses workspace trust and shows real Cargo diagnostics', async t => 
         Range: class {}, DiagnosticSeverity: {Error: 0, Warning: 1}, Uri: {file: p => p}
     };
     activate({subscriptions: []}, api);
+    return {api, commands, files, lines};
+}
+
+test('editor uses workspace trust and shows real Cargo diagnostics', async t => {
+    const root = fixture(t);
+    const {api, commands, files, lines} = editor(root);
     await commands['offhost.check']();
     assert.equal(lines.length, 0);
     api.workspace.isTrusted = true;
@@ -111,4 +116,22 @@ test('editor uses workspace trust and shows real Cargo diagnostics', async t => 
     assert.equal(files.get(path.join(root, 'src/lib.rs'))[0].code, 'E0308');
     commands['offhost.clear']();
     assert.equal(files.size, 0);
+});
+
+test('editor finds files when a member of the workspace is open, also through a link', async t => {
+    const root = fixture(t);
+    fs.writeFileSync(path.join(root, 'Cargo.toml'), '[workspace]\nmembers=["app"]\nresolver="3"\n');
+    fs.mkdirSync(path.join(root, 'app'));
+    fs.renameSync(path.join(root, 'src'), path.join(root, 'app/src'));
+    fs.writeFileSync(path.join(root, 'app/Cargo.toml'),
+        '[package]\nname="probe"\nversion="0.1.0"\nedition="2024"\n');
+    // A junction needs no special rights on Windows. Other systems ignore the type.
+    fs.symlinkSync(path.join(root, 'app'), path.join(root, 'link'), 'junction');
+    for (const name of ['app', 'link']) {
+        const folder = path.join(root, name);
+        const {api, commands, files} = editor(folder);
+        api.workspace.isTrusted = true;
+        await commands['offhost.check']();
+        assert.deepEqual([...files.keys()], [path.join(folder, 'src/lib.rs')]);
+    }
 });

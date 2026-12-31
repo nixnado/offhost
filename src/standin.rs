@@ -93,6 +93,14 @@ impl Tool {
                 .code()
                 .unwrap_or(1));
         }
+        let expanded;
+        let args = match self {
+            Self::Compiler | Self::Archiver | Self::Linker | Self::Resources => {
+                expanded = expand(args, self == Self::Linker)?;
+                &expanded[..]
+            }
+            _ => args,
+        };
         match self {
             Self::Compiler => return compile(args),
             Self::PkgConfig => return pkg_config(args),
@@ -106,7 +114,7 @@ impl Tool {
             }
             Self::Linker => {
                 note("linker")?;
-                for path in linked(args)? {
+                for path in linked(args) {
                     write(&path, b"")?;
                 }
             }
@@ -160,7 +168,10 @@ fn compile(args: &[OsString]) -> io::Result<i32> {
     if has(args, "-E") || has(args, "/E") || has(args, "-EP") {
         return preprocess(args);
     }
-    if has(args, "--version") || has(args, "-v") {
+    let sources = args.iter().map(Path::new).filter(|path| is_source(path));
+    // With something to compile, `-v` only asks for more output.
+    let idle = !has(args, "-c") && output(args).is_none() && sources.clone().next().is_none();
+    if has(args, "--version") || (has(args, "-v") && idle) {
         println!("clang version 19.0.0 (offhost stand-in)");
         return Ok(0);
     }
@@ -168,11 +179,9 @@ fn compile(args: &[OsString]) -> io::Result<i32> {
     if let Some(path) = output(args) {
         write(&path, b"")?;
     } else if has(args, "-c") {
-        for source in args.iter().map(Path::new).filter(|path| is_source(path)) {
-            if let Some(stem) = source.file_stem() {
-                write(&PathBuf::from(stem).with_extension("o"), b"")?;
-            }
-        }
+        sources
+            .filter_map(Path::file_stem)
+            .try_for_each(|stem| write(&PathBuf::from(stem).with_extension("o"), b""))?;
     }
     Ok(0)
 }
@@ -228,28 +237,67 @@ fn archive(args: &[OsString]) -> Option<PathBuf> {
     })
 }
 
-/// The files a Windows linker call names with `/OUT:`, also inside a response file, which rustc
-/// writes as UTF-16.
-fn linked(args: &[OsString]) -> io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    for argument in args.iter().filter_map(|argument| argument.to_str()) {
-        if let Some(file) = argument.strip_prefix('@') {
-            let text = response(&fs::read(file)?);
-            found.extend(text.lines().filter_map(out_path));
-        } else {
-            found.extend(out_path(argument));
+/// The files a Windows linker call names with `/OUT:` or `-OUT:`.
+fn linked(args: &[OsString]) -> Vec<PathBuf> {
+    args.iter()
+        .filter_map(|argument| {
+            let (flag, path) = argument.to_str()?.split_at_checked(5)?;
+            (flag.eq_ignore_ascii_case("/OUT:") || flag.eq_ignore_ascii_case("-OUT:"))
+                .then(|| PathBuf::from(path))
+        })
+        .collect()
+}
+
+/// `args` with each `@file` replaced by the arguments in that file. Without such a file the
+/// argument stays, as in `-install_name @rpath/a.dylib`, unless one is `required`.
+fn expand(args: &[OsString], required: bool) -> io::Result<Vec<OsString>> {
+    let mut expanded = Vec::new();
+    for argument in args {
+        let Some(file) = argument.to_str().and_then(|text| text.strip_prefix('@')) else {
+            expanded.push(argument.clone());
+            continue;
+        };
+        match fs::read(file) {
+            Ok(bytes) => expanded.extend(split(&response(&bytes)).into_iter().map(OsString::from)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !required => {
+                expanded.push(argument.clone());
+            }
+            Err(error) => return Err(io::Error::new(error.kind(), format!("{file}: {error}"))),
         }
     }
-    Ok(found)
+    Ok(expanded)
 }
 
-fn out_path(argument: &str) -> Option<PathBuf> {
-    let argument = argument.trim().trim_matches('"');
-    let (flag, path) = argument.split_at_checked(5)?;
-    flag.eq_ignore_ascii_case("/OUT:")
-        .then(|| PathBuf::from(path.replace("\\\\", "\\")))
+/// The arguments in a response file, separated by white space outside quotes. Tools disagree on
+/// backslashes. Here one is dropped only before a quote or another backslash, so Windows paths
+/// are read both plain and escaped.
+fn split(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quote = None;
+    let mut letters = text.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(letter) = letters.next() {
+        if quote.is_none() && letter.is_whitespace() {
+            found.extend(current.take());
+            continue;
+        }
+        let word = current.get_or_insert_default();
+        match letter {
+            '\\' => word.push(
+                letters
+                    .next_if(|next| matches!(next, '\\' | '"' | '\''))
+                    .unwrap_or(letter),
+            ),
+            '"' | '\'' if quote.is_none() => quote = Some(letter),
+            _ if quote == Some(letter) => quote = None,
+            _ => word.push(letter),
+        }
+    }
+    found.extend(current);
+    found
 }
 
+/// The text of a response file, which rustc writes as UTF-16 for the Windows linker.
 fn response(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => {
@@ -314,7 +362,6 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
         .arg("-E")
         .args(portable(args))
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output();
     match expanded {
         Ok(result) if result.status.success() => io::stdout().write_all(&result.stdout)?,
@@ -336,7 +383,10 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
             println!("clang")
         }
         Err(error) => return Err(error),
-        Ok(_) => return Err(io::Error::other("host preprocessing failed")),
+        Ok(result) => {
+            io::stderr().write_all(&result.stderr)?;
+            return Err(io::Error::other("host preprocessing failed"));
+        }
     }
     Ok(0)
 }
@@ -366,6 +416,18 @@ fn portable(args: &[OsString]) -> Vec<OsString> {
     kept
 }
 
+/// The `pkg-config` options whose value can be the next argument.
+const PKG_CONFIG_VALUES: [&str; 8] = [
+    "--variable",
+    "--define-variable",
+    "--atleast-version",
+    "--exact-version",
+    "--max-version",
+    "--atleast-pkgconfig-version",
+    "--with-path",
+    "--maximum-traverse-depth",
+];
+
 /// Says that every library exists, in the lowest version asked for, with nothing to link.
 fn pkg_config(args: &[OsString]) -> io::Result<i32> {
     let args: Vec<_> = args
@@ -376,11 +438,15 @@ fn pkg_config(args: &[OsString]) -> io::Result<i32> {
         println!("2.3.0");
         return Ok(0);
     }
-    let words: Vec<&str> = args
-        .iter()
-        .filter(|argument| !argument.starts_with("--"))
-        .flat_map(|argument| argument.split_whitespace())
-        .collect();
+    let mut words: Vec<&str> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(argument) = rest.next() {
+        if PKG_CONFIG_VALUES.contains(&argument.as_ref()) {
+            rest.next();
+        } else if !argument.starts_with("--") {
+            words.extend(argument.split_whitespace());
+        }
+    }
     if let Some(library) = words.first() {
         note(&format!("pkg-config {library}"))?;
     }
@@ -460,11 +526,27 @@ mod tests {
         let text = "\u{feff}\"/NOLOGO\"\r\n\"/OUT:C:\\\\t\\\\a.exe\"\r\n";
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         fs::write(&file, bytes).unwrap();
-        let listed = linked(&args(&[&format!("@{}", file.display()), "/out:b.dll"])).unwrap();
+        let given = args(&[&format!("@{}", file.display()), "/out:b.dll", "-OUT:c.dll"]);
+        let listed = linked(&expand(&given, true).unwrap());
         assert_eq!(
             listed,
-            [PathBuf::from("C:\\t\\a.exe"), PathBuf::from("b.dll")]
+            ["C:\\t\\a.exe", "b.dll", "c.dll"].map(PathBuf::from)
         );
+        // The linker cannot go on without its response file. For others it may be a plain name.
+        let missing = args(&["@rpath/offhost-missing"]);
+        assert!(expand(&missing, true).is_err());
+        assert_eq!(expand(&missing, false).unwrap(), missing);
+    }
+
+    #[test]
+    fn response_files_are_split_as_the_tools_do() {
+        assert_eq!(split("-c a.c\r\n  -o\ta.o\n"), ["-c", "a.c", "-o", "a.o"]);
+        assert_eq!(split(r#""-IC:\\a b" 'c d'e"#), [r"-IC:\a b", "c de"]);
+        assert_eq!(
+            split(r#"C:\t\a.o -DX=\"1\" """#),
+            [r"C:\t\a.o", "-DX=\"1\"", ""]
+        );
+        assert_eq!(split(" \n"), Vec::<String>::new());
     }
 
     #[test]

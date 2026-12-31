@@ -43,7 +43,7 @@ npx --package @vscode/vsce vsce package --no-dependencies --out ../../target/dis
 code --install-extension ../../target/dist/offhost-0.1.0.vsix
 ```
 
-Alternatively use **Extensions: Install from VSIX**. Open a trusted Cargo workspace root, save your edits and run **Offhost: Check Portability**. See [extension settings](editors/vscode/README.md). The main extension has no runtime npm dependencies.
+Alternatively use **Extensions: Install from VSIX**. Open a trusted Cargo workspace, save your edits and run **Offhost: Check Portability**. See [extension settings](editors/vscode/README.md). The main extension has no runtime npm dependencies.
 
 ## JSON reports
 

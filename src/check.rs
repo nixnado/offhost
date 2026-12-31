@@ -303,9 +303,6 @@ fn check_one(
     lock.lock().map_err(failed)?;
     let log = folder.join("stand-ins.log");
     reject_link(&log)?;
-    if log.exists() {
-        fs::remove_file(&log).map_err(failed)?;
-    }
     let mut command = Command::new(rust_tool("cargo"));
     command
         .arg(if request.clippy { "clippy" } else { "check" })
@@ -364,8 +361,8 @@ fn check_one(
         report.outcome = Outcome::Unchecked;
         report.reason_code = Some(UncheckedReason::UnreadableEvidence);
         report.reason = Some(format!(
-            "the record of stand-in use is unreadable: {}: {error}",
-            log.display()
+            "the record of stand-in use is unreadable: {error}; delete {} and check again",
+            folder.display()
         ));
     }
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
