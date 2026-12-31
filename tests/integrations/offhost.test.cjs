@@ -125,10 +125,14 @@ test('editor finds files when a member of the workspace is open, also through a 
     fs.renameSync(path.join(root, 'src'), path.join(root, 'app/src'));
     fs.writeFileSync(path.join(root, 'app/Cargo.toml'),
         '[package]\nname="probe"\nversion="0.1.0"\nedition="2024"\n');
-    // A junction needs no special rights on Windows. Other systems ignore the type.
-    fs.symlinkSync(path.join(root, 'app'), path.join(root, 'link'), 'junction');
-    for (const name of ['app', 'link']) {
-        const folder = path.join(root, name);
+    // The link leads to the whole workspace. On Windows Cargo refuses one that leads to a member,
+    // because it does not resolve the folder it starts in. A junction needs no special rights
+    // there, and other systems ignore the type.
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'offhost link '));
+    t.after(() => fs.rmSync(elsewhere, {recursive: true, force: true, maxRetries: 3}));
+    const link = path.join(elsewhere, 'link');
+    fs.symlinkSync(root, link, 'junction');
+    for (const folder of [path.join(root, 'app'), path.join(link, 'app')]) {
         const {api, commands, files} = editor(folder);
         api.workspace.isTrusted = true;
         await commands['offhost.check']();
