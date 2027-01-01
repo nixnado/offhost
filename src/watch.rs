@@ -11,14 +11,63 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-type Snapshot = BTreeMap<PathBuf, (SystemTime, u64)>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                modified: meta.modified()?,
+                len: meta.len(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                modified: meta.modified()?,
+                len: meta.len(),
+            })
+        }
+    }
+}
+
+type Snapshot = BTreeMap<PathBuf, FileStamp>;
 
 fn is_skippable_watch_error(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory
     ) {
         return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const ELOOP: i32 = 40;
+        if error.raw_os_error() == Some(ELOOP) {
+            return true;
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        const ELOOP: i32 = 62;
+        if error.raw_os_error() == Some(ELOOP) {
+            return true;
+        }
     }
     #[cfg(windows)]
     {
@@ -86,7 +135,7 @@ fn snapshot(root: &Path, target: &Path) -> io::Result<Snapshot> {
             if metadata.is_dir() {
                 dirs.push(path);
             } else if metadata.is_file() {
-                files.insert(path, (metadata.modified()?, metadata.len()));
+                files.insert(path, FileStamp::from_metadata(&metadata)?);
             }
         }
     }
@@ -141,5 +190,29 @@ mod tests {
         assert!(snap.keys().any(|p| p.ends_with("lib.rs")));
         assert!(!snap.keys().any(|p| p.ends_with("artifact.rlib")));
         assert!(!snap.keys().any(|p| p.ends_with("HEAD")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_skips_circular_symlinks_and_detects_inode_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let file = src.join("lib.rs");
+        fs::write(&file, "a").unwrap();
+        // Circular symlink inside workspace must not loop or error.
+        std::os::unix::fs::symlink(root, src.join("loop")).unwrap();
+
+        let target = root.join("target");
+        let before = snapshot(root, &target).unwrap();
+        assert!(before.contains_key(&file));
+
+        // Atomic replacement via rename creates a new inode even if len matches.
+        let tmp = src.join(".lib.rs.tmp");
+        fs::write(&tmp, "b").unwrap();
+        fs::rename(&tmp, &file).unwrap();
+        let after = snapshot(root, &target).unwrap();
+        assert_ne!(before.get(&file), after.get(&file));
     }
 }

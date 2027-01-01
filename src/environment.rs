@@ -124,6 +124,35 @@ pub(crate) fn reject_link(path: &Path) -> Result<(), Error> {
     }
 }
 
+/// Refuse symlinks, junctions, and non-regular files (such as FIFOs or device nodes) before
+/// opening a file we own for reading or appending.
+pub(crate) fn reject_non_regular_or_link(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if redirected(&meta) => Err(io::Error::other(format!(
+            "refusing redirected path {}",
+            path.display()
+        ))),
+        Ok(meta) if !meta.is_file() => Err(io::Error::other(format!(
+            "refusing non-regular file {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Create a brand-new sibling temp file with owner-only permissions (`0600`) on Unix.
+pub(crate) fn create_new_private(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 /// Sets up the stand-ins and gives the variables that point build scripts for `target` at them.
 /// Every variable names the target, so build scripts and macros for this computer keep its tools.
 pub(crate) fn stand_ins(
@@ -181,6 +210,15 @@ pub(crate) fn stand_ins(
         let names = ["link.exe", "nasm", "llvm-rc"];
         for name in names {
             place(path.join(name))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(&path).map_err(|e| Error::Io(path.clone(), e))?;
+            if !redirected(&meta) && (meta.permissions().mode() & 0o777) != 0o700 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| Error::Io(path.clone(), e))?;
+            }
         }
         // This folder precedes every host tool on PATH.
         let entries = fs::read_dir(&path).map_err(|e| Error::Io(path.clone(), e))?;
@@ -251,11 +289,18 @@ fn place(program: &Program, file: &Path) -> Result<(), Error> {
         if fs::read_link(file).is_ok_and(|dest| dest == program_path) {
             return Ok(());
         }
-        match fs::remove_file(file) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
-            _ => {}
+        // Replace atomically via sibling temp symlink + rename so there is never a window where
+        // the stand-in binary is missing.
+        let temp = sibling_temp_path(file);
+        if let Err(error) = std::os::unix::fs::symlink(program_path, &temp) {
+            let _ = fs::remove_file(&temp);
+            return Err(failed(error));
         }
-        std::os::unix::fs::symlink(program_path, file).map_err(failed)
+        if let Err(error) = fs::rename(&temp, file) {
+            let _ = fs::remove_file(&temp);
+            return Err(failed(error));
+        }
+        Ok(())
     }
     // Rewriting an executable on every run costs disk writes and virus scans on Windows.
     #[cfg(not(unix))]
@@ -308,7 +353,7 @@ fn openssl(headers: &Path, libraries: &Path) -> Result<(), Error> {
         let temp = sibling_temp_path(&file);
         use std::io::Write;
         let write_result =
-            fs::File::create_new(&temp).and_then(|mut f| f.write_all(content.as_bytes()));
+            create_new_private(&temp).and_then(|mut f| f.write_all(content.as_bytes()));
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temp);
             return Err(failed(error));
@@ -342,5 +387,53 @@ mod tests {
         // The command is read once and compared with every copy.
         fs::write(&program, b"replaced!").unwrap();
         assert!(command.copied_to(&copy));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_place_replaces_symlink_atomically_without_stale_temps() {
+        let folder = tempfile::tempdir().unwrap();
+        let prog_a = folder.path().join("offhost-a");
+        let prog_b = folder.path().join("offhost-b");
+        fs::write(&prog_a, b"a").unwrap();
+        fs::write(&prog_b, b"b").unwrap();
+        let slot = folder.path().join("tools/cc");
+
+        place(&Program::new(&prog_a), &slot).unwrap();
+        assert_eq!(fs::read_link(&slot).unwrap(), prog_a);
+
+        // Replacing with a new target updates atomically and leaves no temp files behind.
+        place(&Program::new(&prog_b), &slot).unwrap();
+        assert_eq!(fs::read_link(&slot).unwrap(), prog_b);
+        let entries: Vec<_> = fs::read_dir(slot.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("cc")]);
+    }
+
+    #[test]
+    fn reject_non_regular_or_link_allows_regular_and_missing_and_rejects_bad_paths() {
+        let folder = tempfile::tempdir().unwrap();
+        let missing = folder.path().join("missing.log");
+        assert!(reject_non_regular_or_link(&missing).is_ok());
+
+        let regular = folder.path().join("regular.log");
+        fs::write(&regular, b"ok").unwrap();
+        assert!(reject_non_regular_or_link(&regular).is_ok());
+
+        // Directories are not regular files.
+        let dir = folder.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        assert!(reject_non_regular_or_link(&dir).is_err());
+
+        #[cfg(unix)]
+        {
+            // Symlinks and special device nodes must be rejected.
+            let link = folder.path().join("link.log");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert!(reject_non_regular_or_link(&link).is_err());
+            assert!(reject_non_regular_or_link(Path::new("/dev/null")).is_err());
+        }
     }
 }

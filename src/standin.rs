@@ -7,7 +7,7 @@
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -24,6 +24,8 @@ pub(crate) const HOST_PATH: &str = "OFFHOST_HOST_PATH";
 pub(crate) const PREPROCESSING: &str = "OFFHOST_PREPROCESSING";
 pub(crate) const OPENSSL: &str = "openssl 3.0";
 const EMPTY_ARCHIVE: &[u8] = b"!<arch>\n";
+/// Maximum size of a linker `@response` file accepted by the stand-in linker (16 MiB).
+const MAX_RESPONSE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A stand-in the command can act as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +158,16 @@ fn note(what: &str) -> io::Result<()> {
     let Some(log) = std::env::var_os(LOG) else {
         return Ok(());
     };
-    let mut log = fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let log_path = Path::new(&log);
+    crate::environment::reject_non_regular_or_link(log_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut log = opts.open(log_path)?;
     let mut line = serde_json::to_vec(&(std::env::var("OUT_DIR").ok(), what))?;
     line.push(b'\n');
     log.write_all(&line)
@@ -246,7 +257,17 @@ fn linked(args: &[OsString]) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for argument in args.iter().filter_map(|argument| argument.to_str()) {
         if let Some(file) = argument.strip_prefix('@') {
-            let text = response(&fs::read(file)?);
+            let mut bytes = Vec::new();
+            fs::File::open(file)?
+                .take(MAX_RESPONSE_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_RESPONSE_FILE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "linker response file exceeds maximum allowed size (16 MiB)",
+                ));
+            }
+            let text = response(&bytes);
             found.extend(text.lines().filter_map(out_path));
         } else {
             found.extend(out_path(argument));
@@ -560,5 +581,15 @@ mod tests {
             headers
         ));
         assert!(!uses_headers(&args(&["/I", "/other", "a.c"]), headers));
+    }
+
+    #[test]
+    fn linked_rejects_oversized_response_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let huge = folder.path().join("huge.rsp");
+        let file = fs::File::create(&huge).unwrap();
+        file.set_len(MAX_RESPONSE_FILE_BYTES + 1024).unwrap();
+        let err = linked(&args(&[&format!("@{}", huge.display())])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

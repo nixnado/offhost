@@ -3,10 +3,13 @@ use crate::TargetReport;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+/// Maximum length of one JSON line in `stand-ins.log` (1 MiB).
+const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
 
 // Cargo reuses OUT_DIR even when a script reruns. Its invocation timestamp changes
 // on a rerun, while a cached build-script-executed message retains the same stamp.
@@ -26,16 +29,9 @@ pub(crate) fn collect(
     scripts: &BTreeMap<PathBuf, String>,
     report: &mut TargetReport,
 ) -> io::Result<()> {
+    crate::environment::reject_non_regular_or_link(log)?;
     let file = log.with_extension("json");
-    match fs::symlink_metadata(&file) {
-        Ok(meta) if crate::environment::redirected(&meta) => {
-            return Err(io::Error::other(
-                "unexpected redirected path in stand-in cache",
-            ));
-        }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
+    crate::environment::reject_non_regular_or_link(&file)?;
     let raw_cache: Cache = fs::read(&file)
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
@@ -47,8 +43,24 @@ pub(crate) fn collect(
     let mut calls = BTreeMap::<PathBuf, Tools>::new();
     let mut all = Tools::new();
     if log.exists() {
-        for line in BufReader::new(fs::File::open(log)?).lines() {
-            let (out, tool): (Option<PathBuf>, String) = serde_json::from_str(&line?)?;
+        let mut reader = BufReader::new(fs::File::open(log)?);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let n = reader
+                .by_ref()
+                .take((MAX_LOG_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw)?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() > MAX_LOG_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stand-in log line exceeds maximum allowed size",
+                ));
+            }
+            let (out, tool): (Option<PathBuf>, String) = serde_json::from_slice(&raw)?;
             if let Some(out) = out {
                 calls
                     .entry(crate::environment::normalize_path_key(&out))
@@ -87,7 +99,7 @@ pub(crate) fn collect(
     }
     if dirty {
         let temp = crate::environment::sibling_temp_path(&file);
-        let write_result = fs::File::create_new(&temp)
+        let write_result = crate::environment::create_new_private(&temp)
             .and_then(|f| serde_json::to_writer(f, &cache).map_err(io::Error::other));
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temp);
@@ -143,5 +155,36 @@ mod tests {
             Some(&["C compiler".to_owned()][..])
         );
         assert!(log.with_extension("json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_rejects_symlinked_or_non_regular_log_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.log");
+        fs::write(&real, "").unwrap();
+        let link_log = dir.path().join("stand-ins.log");
+        std::os::unix::fs::symlink(&real, &link_log).unwrap();
+
+        let scripts = BTreeMap::new();
+        let mut report = TargetReport {
+            target: "x86_64-unknown-linux-gnu".into(),
+            outcome: Outcome::Passed,
+            reason: None,
+            reason_code: None,
+            checked: vec![],
+            diagnostics: vec![],
+            stand_ins: vec![],
+            stand_ins_by_package: BTreeMap::new(),
+            elapsed_ms: 0,
+        };
+        assert!(collect(&link_log, &scripts, &mut report).is_err());
+        assert!(collect(Path::new("/dev/null"), &scripts, &mut report).is_err());
+
+        // Symlinked cache file must also be rejected.
+        let clean_log = dir.path().join("clean.log");
+        fs::write(&clean_log, "").unwrap();
+        std::os::unix::fs::symlink(&real, clean_log.with_extension("json")).unwrap();
+        assert!(collect(&clean_log, &scripts, &mut report).is_err());
     }
 }

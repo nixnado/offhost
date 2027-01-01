@@ -128,7 +128,8 @@ pub(crate) fn validate(request: &Request) -> Result<(), Error> {
                 | "LPT8"
                 | "LPT9"
         );
-        if !target.starts_with(|c: char| c.is_ascii_alphanumeric())
+        if target.len() > 128
+            || !target.starts_with(|c: char| c.is_ascii_alphanumeric())
             || target.contains("..")
             || target.ends_with('.')
             || reserved
@@ -321,7 +322,8 @@ fn check_one(
     reject_link(&workspace.folder)?;
     reject_link(&folder)?;
     fs::create_dir_all(&folder).map_err(failed)?;
-    reject_link(&folder.join(".offhost.lock"))?;
+    let lock_path = folder.join(".offhost.lock");
+    crate::environment::reject_non_regular_or_link(&lock_path).map_err(failed)?;
     // Cargo's lock does not cover tool installation or collection of build evidence.
     struct LockGuard(fs::File);
     impl Drop for LockGuard {
@@ -329,16 +331,18 @@ fn check_one(
             let _ = self.0.unlock();
         }
     }
-    let lock = fs::File::options()
-        .create(true)
-        .append(true)
-        .read(true)
-        .open(folder.join(".offhost.lock"))
-        .map_err(failed)?;
+    let mut lock_opts = fs::File::options();
+    lock_opts.create(true).append(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock = lock_opts.open(&lock_path).map_err(failed)?;
     lock.lock().map_err(failed)?;
     let _lock = LockGuard(lock);
     let log = folder.join("stand-ins.log");
-    reject_link(&log)?;
+    crate::environment::reject_non_regular_or_link(&log).map_err(failed)?;
     if log.exists() {
         fs::remove_file(&log).map_err(failed)?;
     }
@@ -478,7 +482,16 @@ mod tests {
 
     #[test]
     fn validate_rejects_reserved_and_unsafe_target_names() {
-        for bad in ["CON", "nul", "COM1", "lpt9.txt", "a..b", "target."] {
+        let too_long = "a".repeat(129);
+        for bad in [
+            "CON",
+            "nul",
+            "COM1",
+            "lpt9.txt",
+            "a..b",
+            "target.",
+            too_long.as_str(),
+        ] {
             let mut req = Request::new(".", "cargo-offhost");
             req.targets.push(bad.into());
             assert!(
@@ -488,6 +501,7 @@ mod tests {
         }
         let mut ok = Request::new(".", "cargo-offhost");
         ok.targets.push("x86_64-pc-windows-msvc".into());
+        ok.targets.push("x86_64-unknown-linux-musl".into());
         ok.targets.push("aarch64-apple-ios14.0".into());
         assert!(validate(&ok).is_ok());
     }
