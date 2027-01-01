@@ -102,7 +102,37 @@ pub(crate) fn validate(request: &Request) -> Result<(), Error> {
         return Err(Error::Rust("--parallel expects 1, 2 or 3".into()));
     }
     for target in &request.targets {
-        if !target.starts_with(|c: char| c.is_ascii_alphanumeric())
+        let stem = target.split('.').next().unwrap_or(target);
+        let reserved = matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if target.len() > 128
+            || !target.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || target.contains("..")
+            || target.ends_with('.')
+            || reserved
             || !target
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -268,23 +298,26 @@ fn check_one(
         stand_ins_by_package: Default::default(),
         elapsed_ms: 0,
     };
-    match ask(
-        "rustc",
-        &request.project,
-        &["--print", "target-libdir", "--target", target],
-    ) {
-        Ok(folder) if Path::new(folder.trim()).is_dir() => {}
-        Ok(_) => {
-            report.reason_code = Some(UncheckedReason::MissingTarget);
-            report.reason = Some(format!(
-                "the standard library for this target is not installed; run `rustup target add {target}`"
-            ));
-            return Ok(report);
-        }
-        Err(error) => {
-            report.reason_code = Some(UncheckedReason::ToolchainFailure);
-            report.reason = Some(error.to_string());
-            return Ok(report);
+    // The host toolchain was already verified by `host_triple`; skip a redundant `rustc` spawn.
+    if target != host {
+        match ask(
+            "rustc",
+            &request.project,
+            &["--print", "target-libdir", "--target", target],
+        ) {
+            Ok(folder) if Path::new(folder.trim()).is_dir() => {}
+            Ok(_) => {
+                report.reason_code = Some(UncheckedReason::MissingTarget);
+                report.reason = Some(format!(
+                    "the standard library for this target is not installed; run `rustup target add {target}`"
+                ));
+                return Ok(report);
+            }
+            Err(error) => {
+                report.reason_code = Some(UncheckedReason::ToolchainFailure);
+                report.reason = Some(error.to_string());
+                return Ok(report);
+            }
         }
     }
     let folder = workspace.folder.join(target);
@@ -292,17 +325,35 @@ fn check_one(
     reject_link(&workspace.folder)?;
     reject_link(&folder)?;
     fs::create_dir_all(&folder).map_err(failed)?;
-    reject_link(&folder.join(".offhost.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(&folder).map_err(failed)?;
+        if !crate::environment::redirected(&meta) && (meta.permissions().mode() & 0o777) != 0o700 {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).map_err(failed)?;
+        }
+    }
+    let lock_path = folder.join(".offhost.lock");
+    crate::environment::reject_non_regular_or_link(&lock_path).map_err(failed)?;
     // Cargo's lock does not cover tool installation or collection of build evidence.
-    let lock = fs::File::options()
-        .create(true)
-        .append(true)
-        .read(true)
-        .open(folder.join(".offhost.lock"))
-        .map_err(failed)?;
+    struct LockGuard(fs::File);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+    let mut lock_opts = fs::File::options();
+    lock_opts.create(true).append(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock = lock_opts.open(&lock_path).map_err(failed)?;
     lock.lock().map_err(failed)?;
+    let _lock = LockGuard(lock);
     let log = folder.join("stand-ins.log");
-    reject_link(&log)?;
+    crate::environment::reject_non_regular_or_link(&log).map_err(failed)?;
     let mut command = Command::new(rust_tool("cargo"));
     command
         .arg(if request.clippy { "clippy" } else { "check" })
@@ -435,5 +486,31 @@ mod tests {
             Some("b")
         );
         assert_eq!(manifest_path(&args(&["-p", "x"])), None);
+    }
+
+    #[test]
+    fn validate_rejects_reserved_and_unsafe_target_names() {
+        let too_long = "a".repeat(129);
+        for bad in [
+            "CON",
+            "nul",
+            "COM1",
+            "lpt9.txt",
+            "a..b",
+            "target.",
+            too_long.as_str(),
+        ] {
+            let mut req = Request::new(".", "cargo-offhost");
+            req.targets.push(bad.into());
+            assert!(
+                validate(&req).is_err(),
+                "expected target '{bad}' to be rejected"
+            );
+        }
+        let mut ok = Request::new(".", "cargo-offhost");
+        ok.targets.push("x86_64-pc-windows-msvc".into());
+        ok.targets.push("x86_64-unknown-linux-musl".into());
+        ok.targets.push("aarch64-apple-ios14.0".into());
+        assert!(validate(&ok).is_ok());
     }
 }
