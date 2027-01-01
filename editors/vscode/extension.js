@@ -1,9 +1,23 @@
 'use strict';
+const fs = require('node:fs');
 const path = require('node:path');
 const {execFile} = require('node:child_process');
 const {promisify} = require('node:util');
 const execute = promisify(execFile);
 const {parseReport, targetArgs} = require('./report');
+
+// Cargo gives paths relative to the workspace root, which can be above the open folder. A file
+// inside that folder keeps the folder's own spelling, also through a link, so it matches the editor.
+function locator(folder, root) {
+    const real = file => fs.realpathSync.native(file);
+    const [from, base] = [real(folder), real(root)];
+    return name => {
+        const file = path.resolve(base, name);
+        const inside = path.relative(from, file);
+        const outside = inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside);
+        return outside ? file : path.join(folder, inside);
+    };
+}
 
 function activate(context, vscode = require('vscode')) {
     const collection = vscode.languages.createDiagnosticCollection('offhost');
@@ -35,13 +49,16 @@ function activate(context, vscode = require('vscode')) {
                 result = err;
             }
             const {report, outcome} = parseReport(result.stdout, result.code ?? 0, targets);
+            const {stdout: manifest} = await execute('cargo',
+                ['locate-project', '--workspace', '--message-format', 'plain'], options);
+            const locate = locator(folder.uri.fsPath, path.dirname(manifest.trim()));
             const files = new Map();
             for (const row of report.targets) {
                 output.appendLine(row.target + '  ' + row.outcome + '  ' + (row.reason || row.checked.join(', ')));
                 for (const d of row.diagnostics) {
                     output.appendLine(d.rendered || d.message);
                     if (!d.file || !d.line) continue;
-                    const file = path.resolve(folder.uri.fsPath, d.file);
+                    const file = locate(d.file);
                     const line = d.line - 1;
                     const severity = d.level === 'error' ? vscode.DiagnosticSeverity.Error :
                         vscode.DiagnosticSeverity.Warning;

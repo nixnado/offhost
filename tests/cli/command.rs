@@ -89,15 +89,204 @@ fn an_unreadable_record_of_stand_ins_is_no_answer_but_hides_no_error() {
              .write_all(b\"not json\\n\").unwrap();",
         );
         project.write("native/build.rs", &build);
-        project.offhost(&["--target", other_systems()[0]])
+        let run = project.offhost(&["--target", other_systems()[0]]);
+        (project, run)
     };
-    let run = corrupted("");
+    let (project, run) = corrupted("");
     assert_eq!(run.code, 2, "{}", run.text);
     assert_eq!(run.target(0)["outcome"], "unchecked");
     assert_eq!(run.target(0)["reason_code"], "unreadable_evidence");
-    let run = corrupted("pub const BAD: u8 = false;");
+    // Cargo does not run the build script again, so the record is still missing.
+    let again = project.offhost(&["--target", other_systems()[0]]);
+    assert_eq!(again.code, 2, "{}", again.text);
+    assert_eq!(again.target(0)["reason_code"], "unreadable_evidence");
+    let (_, run) = corrupted("pub const BAD: u8 = false;");
     assert_eq!(run.code, 1, "{}", run.text);
     assert_eq!(run.target(0)["outcome"], "failed");
+}
+
+#[test]
+fn a_damaged_cache_of_stand_ins_is_no_answer_until_its_folder_is_deleted() {
+    let project = Project::new("native = { path = \"../native\" }", "");
+    native(&project);
+    let target = other_systems()[0];
+    let used = serde_json::json!(["C archiver", "C compiler"]);
+    let check = || project.offhost(&["--target", target]);
+    let folder = project.path(&format!("app/target/offhost/{target}"));
+    let cache = folder.join("stand-ins.json");
+    assert_eq!(check().target(0)["stand_ins"], used);
+    let intact = std::fs::read(&cache).unwrap();
+    for damaged in [&b"garbage"[..], &intact[..intact.len() / 2], b""] {
+        std::fs::write(&cache, damaged).unwrap();
+        for _ in 0..2 {
+            let run = check();
+            assert_eq!(run.code, 2, "{}", run.text);
+            assert_eq!(run.target(0)["reason_code"], "unreadable_evidence");
+            let reason = run.target(0)["reason"].as_str().unwrap().to_owned();
+            assert!(reason.contains("stand-ins.json"), "{reason}");
+            assert!(reason.contains("delete"), "{reason}");
+        }
+    }
+    // The control: the intact cache passes, and so does a check that follows the advice.
+    std::fs::write(&cache, intact).unwrap();
+    assert_eq!(check().target(0)["stand_ins"], used);
+    std::fs::write(&cache, "garbage").unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let run = check();
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(run.target(0)["stand_ins"], used);
+}
+
+#[test]
+fn an_interrupted_check_does_not_lose_the_record_of_stand_ins() {
+    let project = Project::new("native = { path = \"../native\" }", "");
+    native(&project);
+    // The project's own build script waits, so the check can be stopped after `native` is done.
+    project.write(
+        "app/build.rs",
+        r#"
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::write(folder.join("started"), "").unwrap();
+    for _ in 0..600 {
+        if folder.join("go").exists() { return; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+"#,
+    );
+    let target = other_systems()[0];
+    let folder = project.path(&format!("app/target/offhost/{target}"));
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-offhost"))
+        .args(["offhost", "--target", target])
+        .current_dir(project.path("app"))
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready = || {
+        project.path("app/started").exists()
+            && std::fs::read_to_string(folder.join("stand-ins.log"))
+                .is_ok_and(|log| log.contains("C archiver"))
+    };
+    let begun = std::time::Instant::now();
+    while !ready() && begun.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let was_ready = ready();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    project.write("app/go", "");
+    assert!(was_ready, "the build scripts did not run");
+    // Cargo itself may outlive offhost. The next check waits for its build folder.
+    for _ in 0..2 {
+        let run = project.offhost(&["--target", target]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        assert_eq!(
+            run.target(0)["stand_ins_by_package"]["native"],
+            serde_json::json!(["C archiver", "C compiler"])
+        );
+    }
+}
+
+#[test]
+fn verbose_and_response_file_calls_still_write_their_outputs() {
+    let project = Project::new("", "");
+    project.write("app/a.c", "int a;\n");
+    project.write(
+        "app/build.rs",
+        r#"
+use std::{env, fs, process::Command};
+fn main() {
+    let target = env::var("TARGET").unwrap().replace('-', "_");
+    let out = env::var("OUT_DIR").unwrap();
+    let run = |name: &str, args: &[&str]| {
+        let done = Command::new(env::var(format!("{name}_{target}")).unwrap()).args(args).output().unwrap();
+        assert!(done.status.success(), "{name} {args:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    let file = |name: &str| format!("{out}/{name}");
+    // Alone, `-v` asks for the version. This is no use of the compiler.
+    assert!(run("CC", &["-v"]).contains("clang version"));
+    if env::var_os("CARGO_FEATURE_COMPILE").is_none() { return; }
+    run("CC", &["-v", "-c", "a.c", "-o", &file("v.o")]);
+    assert!(fs::exists(file("v.o")).unwrap(), "no object with -v");
+    let quoted = |path: &str| format!("\"{}\"", path.replace('\\', "\\\\"));
+    fs::write(file("cc.rsp"), format!("-c a.c\n-o {}", quoted(&file("a b.o")))).unwrap();
+    run("CC", &[&format!("@{}", file("cc.rsp"))]);
+    assert!(fs::exists(file("a b.o")).unwrap(), "no object with a response file");
+    fs::write(file("ar.rsp"), format!("cq {} a.o", quoted(&file("liba.a")))).unwrap();
+    run("AR", &[&format!("@{}", file("ar.rsp"))]);
+    assert!(fs::exists(file("liba.a")).unwrap(), "no archive with a response file");
+    // Not a response file, although it starts like one.
+    run("CC", &["a.o", "-install_name", "@rpath/a.dylib", "-o", &file("a.dylib")]);
+    assert!(fs::exists(file("a.dylib")).unwrap());
+}
+"#,
+    );
+    let manifest = std::fs::read_to_string(project.path("app/Cargo.toml")).unwrap();
+    project.write(
+        "app/Cargo.toml",
+        &format!("{manifest}[features]\ncompile = []\n"),
+    );
+    for target in other_systems() {
+        let run = project.offhost(&["--target", target]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        assert_eq!(run.target(0)["stand_ins"], serde_json::json!([]));
+        let run = project.offhost(&["--target", target, "--features", "compile"]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        assert_eq!(
+            run.target(0)["stand_ins"],
+            serde_json::json!(["C archiver", "C compiler"])
+        );
+    }
+}
+
+#[test]
+fn a_failed_host_preprocessor_says_why() {
+    let project = Project::new("", "");
+    project.write("app/a.c", "#include <offhost-missing-header.h>\n");
+    project.write(
+        "app/build.rs",
+        r#"
+fn main() {
+    let target = std::env::var("TARGET").unwrap().replace('-', "_");
+    let cc = std::env::var(format!("CC_{target}")).unwrap();
+    let done = std::process::Command::new(cc).args(["-E", "a.c"]).status().unwrap();
+    if !done.success() { std::process::exit(1); }
+}
+"#,
+    );
+    // Any program that fails with a message will do, so no C compiler is needed.
+    let run = project.offhost_with(
+        &["--target", other_systems()[0]],
+        &[("OFFHOST_HOST_CC", "rustc")],
+    );
+    assert_eq!(run.code, 2, "{}", run.text);
+    assert_eq!(run.target(0)["reason_code"], "build_script_failure");
+    let reason = run.target(0)["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("error: "), "{reason}");
+    assert!(!reason.contains("host preprocessing failed"), "{reason}");
+}
+
+#[test]
+fn a_manifest_path_selects_another_project() {
+    let project = Project::new("", "");
+    project.package("other", "", "pub const BAD: u8 = false;");
+    let target = other_systems()[0];
+    assert_eq!(project.offhost(&["--target", target]).code, 0);
+    let path = "../other/Cargo.toml";
+    for args in [
+        &["--manifest-path", path][..],
+        &["--manifest-path=../other/Cargo.toml"],
+    ] {
+        let run = project.offhost(&[&["--target", target], args].concat());
+        assert_eq!(run.code, 1, "{}", run.text);
+        assert_eq!(run.target(0)["diagnostics"][0]["package"], "other");
+    }
 }
 
 #[test]
@@ -604,6 +793,11 @@ fn main() {
     assert_eq!(run("PKG_CONFIG", &["--modversion", "libfoo >= 1.2"]), "1.2");
     assert_eq!(run("PKG_CONFIG", &["--modversion", "libfoo > 1.0"]), "1.0.1");
     assert_eq!(run("PKG_CONFIG", &["--libs", "--cflags", "libfoo"]), "");
+    // A value after an option is not a library.
+    for option in ["--variable", "--atleast-version", "--define-variable"] {
+        run("PKG_CONFIG", &[option, "value", "libfoo"]);
+    }
+    run("PKG_CONFIG", &["--atleast-pkgconfig-version", "0.9"]);
     assert!(run("CMAKE", &["--version"]).starts_with("cmake version 3."));
     run("CMAKE", &["-S", ".", "-B", "build"]);
 }

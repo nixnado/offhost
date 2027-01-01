@@ -96,7 +96,7 @@ The Rust code of the packages you chose compiles for that platform, with the fea
 
 Cargo must report at least one workspace artifact other than a build script. Procedural macros count only when the target is this computer's own, because Cargo builds them for the host. Cached artifacts count. If Cargo skips every target because required features are missing, the result is `Unchecked`. With a mix of enabled and skipped targets, use `--explain` to see which targets Cargo reported. Build scripts can select different Rust code when given simulated headers or libraries.
 
-The report lists the stand-ins that were used. Offhost associates tool calls with build scripts through `OUT_DIR`. It reuses evidence when Cargo reports the same build script invocation. This relies on Cargo's timestamp layout. If that layout is unknown, only live calls are listed. An empty list does not prove that native dependencies were verified.
+The report lists the stand-ins that were used. Offhost associates tool calls with build scripts through `OUT_DIR`. It reuses evidence when Cargo reports the same build script invocation. This relies on Cargo's timestamp layout. If that layout is unknown, only live calls are listed. If the record of tool calls is damaged, the result is `Unchecked` until you delete the target's folder named in the message. An empty list does not prove that native dependencies were verified.
 
 Offhost does not replace CI on the real platform; it finds compile errors before you push.
 

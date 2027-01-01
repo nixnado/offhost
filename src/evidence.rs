@@ -24,6 +24,9 @@ fn invocation(out: &Path) -> Option<std::time::SystemTime> {
 type Tools = BTreeSet<String>;
 type Cache = BTreeMap<PathBuf, (SystemTime, Tools)>;
 
+/// Adds the stand-ins that were used to `report`. The log is removed only once the cache holds
+/// what it says. Cargo does not repeat a finished build script, so a log left by an interrupted
+/// check, or one that cannot be read, must still be there for the next.
 pub(crate) fn collect(
     log: &Path,
     scripts: &BTreeMap<PathBuf, String>,
@@ -32,10 +35,11 @@ pub(crate) fn collect(
     crate::environment::reject_non_regular_or_link(log)?;
     let file = log.with_extension("json");
     crate::environment::reject_non_regular_or_link(&file)?;
-    let raw_cache: Cache = fs::read(&file)
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default();
+    let raw_cache: Cache = match fs::read(&file) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|error| unreadable(&file, error))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Cache::new(),
+        Err(error) => return Err(unreadable(&file, error)),
+    };
     let mut cache: Cache = raw_cache
         .into_iter()
         .map(|(k, v)| (crate::environment::normalize_path_key(&k), v))
@@ -55,12 +59,13 @@ pub(crate) fn collect(
                 break;
             }
             if raw.len() > MAX_LOG_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(unreadable(
+                    log,
                     "stand-in log line exceeds maximum allowed size",
                 ));
             }
-            let (out, tool): (Option<PathBuf>, String) = serde_json::from_slice(&raw)?;
+            let (out, tool): (Option<PathBuf>, String) =
+                serde_json::from_slice(&raw).map_err(|error| unreadable(log, error))?;
             if let Some(out) = out {
                 calls
                     .entry(crate::environment::normalize_path_key(&out))
@@ -110,14 +115,57 @@ pub(crate) fn collect(
             return Err(error);
         }
     }
+    if log.exists() {
+        fs::remove_file(log).map_err(|error| unreadable(log, error))?;
+    }
     report.stand_ins = all.into_iter().collect();
     Ok(())
+}
+
+fn unreadable(file: &Path, error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{}: {error}", file.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::report::Outcome;
+
+    #[test]
+    fn the_log_goes_only_after_the_cache_holds_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        let log = path("stand-ins.log");
+        let out = path("script/out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(path("script/invoked.timestamp"), "").unwrap();
+        let scripts = BTreeMap::from([(out.clone(), "native".to_owned())]);
+        let used = || {
+            let mut report = TargetReport {
+                target: "t".into(),
+                outcome: Outcome::Passed,
+                reason: None,
+                reason_code: None,
+                checked: vec![],
+                diagnostics: vec![],
+                stand_ins: vec![],
+                stand_ins_by_package: Default::default(),
+                elapsed_ms: 0,
+            };
+            collect(&log, &scripts, &mut report).map(|()| report.stand_ins)
+        };
+        // The second round replaces an existing cache.
+        for tool in ["C compiler", "linker"] {
+            fs::write(&log, serde_json::to_vec(&(&out, tool)).unwrap()).unwrap();
+            assert_eq!(used().unwrap(), [tool]);
+            assert!(!log.exists());
+            assert_eq!(used().unwrap(), [tool], "from the cache");
+        }
+        fs::write(&log, "not json\n").unwrap();
+        for _ in 0..2 {
+            assert!(used().unwrap_err().to_string().contains("stand-ins.log"));
+        }
+    }
 
     #[test]
     fn evidence_matches_and_persists_cache_atomically() {
