@@ -3,6 +3,26 @@
 
 use crate::project::{LINUX, Project, WINDOWS, other_systems};
 
+#[cfg(unix)]
+#[test]
+fn preprocessor_preserves_absolute_source_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let cc = dir.path().join("cc");
+    std::fs::copy(env!("CARGO_BIN_EXE_cargo-offhost"), &cc).unwrap();
+    let output = std::process::Command::new(cc)
+        .env("OFFHOST_HOST_CC", "/bin/echo")
+        .args(["-E", "/UOLD", "/DVALUE=1", "/Iinc", "/Users/me/sample.c"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    // GNU echo consumes the leading -E, while BSD echo prints it.
+    let args = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        args.strip_prefix("-E ").unwrap_or(&args).trim_end(),
+        "-UOLD -DVALUE=1 -Iinc /Users/me/sample.c"
+    );
+}
+
 #[test]
 fn only_the_openssl_version_probe_gets_a_version_without_a_host_compiler() {
     let project = Project::new("openssl-sys = { path = \"../openssl-sys\" }", "");
@@ -29,6 +49,16 @@ fn main() {
             .args(["-E", "-I", path, "build/expando.c"]).output().unwrap()
     };
     assert!(!probe(&format!("{headers}-other")).status.success());
+    for inputs in [
+        &["-include", "build/expando.c", "missing.c"][..],
+        &["build/expando.c", "missing.c"],
+        &["other/build/expando.c"],
+    ] {
+        let result = Command::new(&cc)
+            .env("OFFHOST_HOST_CC", "missing-offhost-test-compiler")
+            .args(["-E", "-I", &headers]).args(inputs).output().unwrap();
+        assert!(!result.status.success(), "{inputs:?}");
+    }
     let version = probe(&headers);
     assert!(version.status.success());
     assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "RUST_VERSION_NEW_OPENSSL_3_0_0");

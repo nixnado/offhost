@@ -3,10 +3,13 @@ use crate::TargetReport;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+/// Maximum length of one JSON line in `stand-ins.log` (1 MiB).
+const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
 
 // Cargo reuses OUT_DIR even when a script reruns. Its invocation timestamp changes
 // on a rerun, while a cached build-script-executed message retains the same stamp.
@@ -26,37 +29,60 @@ pub(crate) fn collect(
     scripts: &BTreeMap<PathBuf, String>,
     report: &mut TargetReport,
 ) -> io::Result<()> {
+    crate::environment::reject_non_regular_or_link(log)?;
     let file = log.with_extension("json");
-    if file.is_symlink() {
-        return Err(io::Error::other("unexpected symlink in stand-in cache"));
-    }
-    let mut cache: Cache = fs::read(&file)
+    crate::environment::reject_non_regular_or_link(&file)?;
+    let raw_cache: Cache = fs::read(&file)
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default();
+    let mut cache: Cache = raw_cache
+        .into_iter()
+        .map(|(k, v)| (crate::environment::normalize_path_key(&k), v))
+        .collect();
     let mut calls = BTreeMap::<PathBuf, Tools>::new();
     let mut all = Tools::new();
     if log.exists() {
-        for line in BufReader::new(fs::File::open(log)?).lines() {
-            let (out, tool): (Option<PathBuf>, String) = serde_json::from_str(&line?)?;
+        let mut reader = BufReader::new(fs::File::open(log)?);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let n = reader
+                .by_ref()
+                .take((MAX_LOG_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw)?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() > MAX_LOG_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stand-in log line exceeds maximum allowed size",
+                ));
+            }
+            let (out, tool): (Option<PathBuf>, String) = serde_json::from_slice(&raw)?;
             if let Some(out) = out {
-                calls.entry(out).or_default().insert(tool.clone());
+                calls
+                    .entry(crate::environment::normalize_path_key(&out))
+                    .or_default()
+                    .insert(tool.clone());
             }
             all.insert(tool);
         }
     }
     let mut dirty = false;
     for (out, package) in scripts {
-        let mut tools = calls.remove(out).unwrap_or_default();
+        let key = crate::environment::normalize_path_key(out);
+        let mut tools = calls.remove(&key).unwrap_or_default();
         if let Some(stamp) = invocation(out) {
             if tools.is_empty() {
-                if let Some((previous, cached)) = cache.get(out)
+                if let Some((previous, cached)) = cache.get(&key)
                     && *previous == stamp
                 {
                     tools.clone_from(cached);
                 }
             } else {
-                cache.insert(out.clone(), (stamp, tools.clone()));
+                cache.insert(key, (stamp, tools.clone()));
                 dirty = true;
             }
         }
@@ -72,11 +98,131 @@ pub(crate) fn collect(
         }
     }
     if dirty {
-        if file.exists() {
-            fs::remove_file(&file)?;
+        let temp = crate::environment::sibling_temp_path(&file);
+        let write_result = crate::environment::create_new_private(&temp)
+            .and_then(|f| serde_json::to_writer(f, &cache).map_err(io::Error::other));
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
         }
-        serde_json::to_writer(fs::File::create_new(file)?, &cache)?;
+        if let Err(error) = crate::environment::rename_replace(&temp, &file) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
     }
     report.stand_ins = all.into_iter().collect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::Outcome;
+
+    #[test]
+    fn evidence_matches_and_persists_cache_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("build/pkg/out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(dir.path().join("build/pkg/invoked.timestamp"), b"").unwrap();
+
+        let log = dir.path().join("stand-ins.log");
+        let logged_out = if cfg!(windows) {
+            out_dir.to_string_lossy().to_uppercase()
+        } else {
+            out_dir.to_string_lossy().into_owned()
+        };
+        let line = serde_json::to_string(&(Some(logged_out), "C compiler")).unwrap();
+        fs::write(&log, format!("{line}\n")).unwrap();
+
+        let mut scripts = BTreeMap::new();
+        scripts.insert(out_dir.clone(), "pkg".to_owned());
+        let mut report = TargetReport {
+            target: "x86_64-pc-windows-msvc".into(),
+            outcome: Outcome::Passed,
+            reason: None,
+            reason_code: None,
+            checked: vec![],
+            diagnostics: vec![],
+            stand_ins: vec![],
+            stand_ins_by_package: BTreeMap::new(),
+            elapsed_ms: 0,
+        };
+        collect(&log, &scripts, &mut report).unwrap();
+        assert_eq!(report.stand_ins, vec!["C compiler"]);
+        assert_eq!(
+            report.stand_ins_by_package.get("pkg").map(Vec::as_slice),
+            Some(&["C compiler".to_owned()][..])
+        );
+        assert!(log.with_extension("json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_rejects_symlinked_or_non_regular_log_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.log");
+        fs::write(&real, "").unwrap();
+        let link_log = dir.path().join("stand-ins.log");
+        std::os::unix::fs::symlink(&real, &link_log).unwrap();
+
+        let scripts = BTreeMap::new();
+        let mut report = TargetReport {
+            target: "x86_64-unknown-linux-gnu".into(),
+            outcome: Outcome::Passed,
+            reason: None,
+            reason_code: None,
+            checked: vec![],
+            diagnostics: vec![],
+            stand_ins: vec![],
+            stand_ins_by_package: BTreeMap::new(),
+            elapsed_ms: 0,
+        };
+        assert!(collect(&link_log, &scripts, &mut report).is_err());
+        assert!(collect(Path::new("/dev/null"), &scripts, &mut report).is_err());
+
+        // Symlinked cache file must also be rejected.
+        let clean_log = dir.path().join("clean.log");
+        fs::write(&clean_log, "").unwrap();
+        std::os::unix::fs::symlink(&real, clean_log.with_extension("json")).unwrap();
+        assert!(collect(&clean_log, &scripts, &mut report).is_err());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn evidence_matches_var_and_private_var_out_dir_on_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("build/pkg/out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(dir.path().join("build/pkg/invoked.timestamp"), b"").unwrap();
+
+        let canon_out = fs::canonicalize(&out_dir).unwrap();
+        let non_canon_out = canon_out
+            .strip_prefix("/private")
+            .map(|rest| Path::new("/").join(rest))
+            .unwrap_or_else(|_| out_dir.clone());
+
+        let log = dir.path().join("stand-ins.log");
+        let line = serde_json::to_string(&(Some(non_canon_out), "C compiler")).unwrap();
+        fs::write(&log, format!("{line}\n")).unwrap();
+
+        let mut scripts = BTreeMap::new();
+        scripts.insert(canon_out, "pkg".to_owned());
+        let mut report = TargetReport {
+            target: "x86_64-unknown-linux-gnu".into(),
+            outcome: Outcome::Passed,
+            reason: None,
+            reason_code: None,
+            checked: vec![],
+            diagnostics: vec![],
+            stand_ins: vec![],
+            stand_ins_by_package: BTreeMap::new(),
+            elapsed_ms: 0,
+        };
+        collect(&log, &scripts, &mut report).unwrap();
+        assert_eq!(
+            report.stand_ins_by_package.get("pkg").map(Vec::as_slice),
+            Some(&["C compiler".to_owned()][..])
+        );
+    }
 }
