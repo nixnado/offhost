@@ -52,12 +52,13 @@ impl Tool {
     pub fn named(program: &OsStr) -> Option<Self> {
         let stem = Path::new(program).file_stem()?.to_str()?;
         // The name build scripts look for on PATH when they are not told of another.
-        if stem == "llvm-rc" {
+        // Match case-insensitively because Windows callers often pass uppercase `CC.EXE` or `LINK.EXE`.
+        if stem.eq_ignore_ascii_case("llvm-rc") {
             return Some(Self::Resources);
         }
         TOOLS
             .iter()
-            .find(|(_, name)| *name == stem)
+            .find(|(_, name)| name.eq_ignore_ascii_case(stem))
             .map(|(tool, _)| *tool)
     }
 
@@ -139,7 +140,12 @@ fn has(args: &[OsString], wanted: &str) -> bool {
 }
 
 fn write(path: &Path, content: &[u8]) -> io::Result<()> {
-    if path.as_os_str() == "-" || path == Path::new("/dev/null") || path == Path::new("NUL") {
+    if path.as_os_str() == "-"
+        || path == Path::new("/dev/null")
+        || path
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("nul") || s.eq_ignore_ascii_case(r"\\.\nul"))
+    {
         return Ok(());
     }
     fs::write(path, content)
@@ -157,7 +163,8 @@ fn note(what: &str) -> io::Result<()> {
 }
 
 fn compile(args: &[OsString]) -> io::Result<i32> {
-    if has(args, "-E") || has(args, "/E") || has(args, "-EP") {
+    if has(args, "-E") || has(args, "/E") || has(args, "-EP") || has(args, "/EP") || has(args, "/P")
+    {
         return preprocess(args);
     }
     if has(args, "--version") || has(args, "-v") {
@@ -167,10 +174,11 @@ fn compile(args: &[OsString]) -> io::Result<i32> {
     note("C compiler")?;
     if let Some(path) = output(args) {
         write(&path, b"")?;
-    } else if has(args, "-c") {
+    } else if has(args, "-c") || has(args, "/c") {
+        let ext = if has(args, "/c") { "obj" } else { "o" };
         for source in args.iter().map(Path::new).filter(|path| is_source(path)) {
             if let Some(stem) = source.file_stem() {
-                write(&PathBuf::from(stem).with_extension("o"), b"")?;
+                write(&PathBuf::from(stem).with_extension(ext), b"")?;
             }
         }
     }
@@ -184,8 +192,8 @@ fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| known.contains(&extension))
 }
 
-/// `-o path`, `-opath`, `/Fopath`, `/fo path` and their dash forms. The last one counts, as it
-/// does for the real tools.
+/// `-o path`, `-opath`, `/Fopath`, `/Fepath`, `/fo path` and their dash forms. The last one
+/// counts, as it does for the real tools.
 fn output(args: &[OsString]) -> Option<PathBuf> {
     let mut found = None;
     let mut args = args.iter();
@@ -193,13 +201,17 @@ fn output(args: &[OsString]) -> Option<PathBuf> {
         let Some(text) = argument.to_str() else {
             continue;
         };
-        if matches!(text, "-o" | "/fo" | "-fo" | "/FO" | "/Fo" | "-Fo") {
+        if matches!(
+            text,
+            "-o" | "/fo" | "-fo" | "/FO" | "/Fo" | "-Fo" | "/Fe" | "-Fe"
+        ) {
             found = args.next().map(PathBuf::from).or(found);
             continue;
         }
-        for prefix in ["/Fo", "-Fo", "/fo", "-fo"] {
+        for prefix in ["/Fo", "-Fo", "/fo", "-fo", "/Fe", "-Fe"] {
             // `-fomit-frame-pointer` and `-force_load` are not outputs: a path is.
             if let Some(path) = text.strip_prefix(prefix)
+                && !path.is_empty()
                 && (prefix.contains('F') || Path::new(path).extension().is_some())
             {
                 found = Some(PathBuf::from(path.trim_start_matches(':')));
@@ -221,9 +233,9 @@ fn archive(args: &[OsString]) -> Option<PathBuf> {
             .iter()
             .find_map(|prefix| text.strip_prefix(prefix))
             .unwrap_or(text);
-        let known = Path::new(path)
-            .extension()
-            .is_some_and(|extension| extension == "a" || extension == "lib");
+        let known = Path::new(path).extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("a") || extension.eq_ignore_ascii_case("lib")
+        });
         known.then(|| PathBuf::from(path))
     })
 }
@@ -268,19 +280,29 @@ fn response(bytes: &[u8]) -> String {
 // Only answer the openssl-sys version probe for our own simulated headers.
 // Other preprocessing requests must never receive an invented version.
 fn uses_headers(args: &[OsString], headers: &Path) -> bool {
+    let wanted = crate::environment::normalize_path_key(headers);
+    let matches_headers = |p: &Path| crate::environment::normalize_path_key(p) == wanted;
     args.iter().enumerate().any(|(i, arg)| {
-        (arg == "-I" && args.get(i + 1).is_some_and(|p| Path::new(p) == headers))
+        ((arg == "-I" || arg == "/I")
+            && args
+                .get(i + 1)
+                .is_some_and(|p| matches_headers(Path::new(p))))
             || arg
                 .to_str()
-                .and_then(|s| s.strip_prefix("-I"))
-                .is_some_and(|p| Path::new(p) == headers)
+                .and_then(|s| s.strip_prefix("-I").or_else(|| s.strip_prefix("/I")))
+                .filter(|p| !p.is_empty())
+                .is_some_and(|p| matches_headers(Path::new(p)))
     })
 }
 
 fn openssl_probe(args: &[OsString]) -> bool {
     let source = Path::new("build/expando.c");
+    let source_key = crate::environment::normalize_path_key(source);
     std::env::var_os("CARGO_PKG_NAME").as_deref() == Some(OsStr::new("openssl-sys"))
-        && args.iter().any(|arg| Path::new(arg) == source)
+        && args.iter().any(|arg| {
+            let p = Path::new(arg);
+            p == source || crate::environment::normalize_path_key(p).ends_with(&source_key)
+        })
         && fs::read_to_string(source).is_ok_and(|text| {
             text.contains("#include <openssl/opensslv.h>")
             && text.contains("RUST_VERSION_NEW_OPENSSL_")
@@ -349,6 +371,7 @@ fn resource_script(args: &[OsString]) -> Option<&Path> {
 }
 
 /// Include folders, definitions and source files.
+/// Translates MSVC `/I`, `/D` and `/U` flags to `-I`, `-D` and `-U` for the host preprocessor.
 fn portable(args: &[OsString]) -> Vec<OsString> {
     let mut kept = Vec::new();
     let mut args = args.iter();
@@ -357,6 +380,18 @@ fn portable(args: &[OsString]) -> Vec<OsString> {
         if matches!(text.as_ref(), "-I" | "-D" | "-U" | "-isystem" | "-include") {
             kept.push(argument.clone());
             kept.extend(args.next().cloned());
+        } else if let Some(rest) = text.strip_prefix('/')
+            && matches!(rest, "I" | "D" | "U")
+        {
+            kept.push(OsString::from(format!("-{rest}")));
+            kept.extend(args.next().cloned());
+        } else if let Some(rest) = text
+            .strip_prefix("/I")
+            .map(|r| format!("-I{r}"))
+            .or_else(|| text.strip_prefix("/D").map(|r| format!("-D{r}")))
+            .or_else(|| text.strip_prefix("/U").map(|r| format!("-U{r}")))
+        {
+            kept.push(OsString::from(rest));
         } else if ["-I", "-D", "-U"].iter().any(|flag| text.starts_with(flag))
             || is_source(Path::new(argument))
         {
@@ -419,8 +454,12 @@ mod tests {
     #[test]
     fn only_tool_names_ask_for_a_stand_in() {
         assert_eq!(Tool::named("/x/cc".as_ref()), Some(Tool::Compiler));
+        assert_eq!(Tool::named("CC.EXE".as_ref()), Some(Tool::Compiler));
         assert_eq!(Tool::named("link.exe".as_ref()), Some(Tool::Linker));
+        assert_eq!(Tool::named("LINK.EXE".as_ref()), Some(Tool::Linker));
         assert_eq!(Tool::named("/x/llvm-rc".as_ref()), Some(Tool::Resources));
+        assert_eq!(Tool::named("LLVM-RC.EXE".as_ref()), Some(Tool::Resources));
+        assert_eq!(Tool::named("CMAKE.EXE".as_ref()), Some(Tool::Cmake));
         assert_eq!(Tool::named("/x/cargo-offhost".as_ref()), None);
         assert_eq!(Tool::named("".as_ref()), None);
     }
@@ -431,6 +470,10 @@ mod tests {
         assert_eq!(found(&["-c", "a.c", "-o", "a.o"]).as_deref(), Some("a.o"));
         assert_eq!(found(&["-o/x/a.o"]).as_deref(), Some("/x/a.o"));
         assert_eq!(found(&["-Foa.obj", "a.c"]).as_deref(), Some("a.obj"));
+        assert_eq!(
+            found(&["/Fe:probe.exe", "a.c"]).as_deref(),
+            Some("probe.exe")
+        );
         assert_eq!(found(&["/fo", "a.res"]).as_deref(), Some("a.res"));
         assert_eq!(found(&["-fomit-frame-pointer", "a.c"]), None);
         assert_eq!(found(&["-force", "-c", "a.c"]), None);
@@ -453,6 +496,8 @@ mod tests {
         assert_eq!(found, Path::new("libx.a"));
         let found = archive(&args(&["-nologo", "-out:x.lib", "a.o"])).unwrap();
         assert_eq!(found, Path::new("x.lib"));
+        let found = archive(&args(&["/OUT:FOO.LIB", "a.obj"])).unwrap();
+        assert_eq!(found, Path::new("FOO.LIB"));
         assert_eq!(archive(&args(&["s"])), None);
 
         let folder = tempfile::tempdir().unwrap();
@@ -475,10 +520,45 @@ mod tests {
             "-I",
             "inc",
             "-Iother",
+            "/I",
+            "win_inc",
+            "/Iwin_other",
             "-DX=1",
+            "/DY=2",
+            "/U",
+            "OLD",
             "-E",
             "a.c",
         ]));
-        assert_eq!(kept, args(&["-I", "inc", "-Iother", "-DX=1", "a.c"]));
+        assert_eq!(
+            kept,
+            args(&[
+                "-I",
+                "inc",
+                "-Iother",
+                "-I",
+                "win_inc",
+                "-Iwin_other",
+                "-DX=1",
+                "-DY=2",
+                "-U",
+                "OLD",
+                "a.c"
+            ])
+        );
+    }
+
+    #[test]
+    fn header_detection_accepts_msvc_slash_i() {
+        let headers = Path::new("/tmp/offhost/openssl/include");
+        assert!(uses_headers(
+            &args(&["/I", "/tmp/offhost/openssl/include", "a.c"]),
+            headers
+        ));
+        assert!(uses_headers(
+            &args(&["/I/tmp/offhost/openssl/include", "a.c"]),
+            headers
+        ));
+        assert!(!uses_headers(&args(&["/I", "/other", "a.c"]), headers));
     }
 }

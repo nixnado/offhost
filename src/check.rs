@@ -102,7 +102,36 @@ pub(crate) fn validate(request: &Request) -> Result<(), Error> {
         return Err(Error::Rust("--parallel expects 1, 2 or 3".into()));
     }
     for target in &request.targets {
+        let stem = target.split('.').next().unwrap_or(target);
+        let reserved = matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
         if !target.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || target.contains("..")
+            || target.ends_with('.')
+            || reserved
             || !target
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -294,6 +323,12 @@ fn check_one(
     fs::create_dir_all(&folder).map_err(failed)?;
     reject_link(&folder.join(".offhost.lock"))?;
     // Cargo's lock does not cover tool installation or collection of build evidence.
+    struct LockGuard(fs::File);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
     let lock = fs::File::options()
         .create(true)
         .append(true)
@@ -301,6 +336,7 @@ fn check_one(
         .open(folder.join(".offhost.lock"))
         .map_err(failed)?;
     lock.lock().map_err(failed)?;
+    let _lock = LockGuard(lock);
     let log = folder.join("stand-ins.log");
     reject_link(&log)?;
     if log.exists() {
@@ -438,5 +474,21 @@ mod tests {
             Some("b")
         );
         assert_eq!(manifest_path(&args(&["-p", "x"])), None);
+    }
+
+    #[test]
+    fn validate_rejects_reserved_and_unsafe_target_names() {
+        for bad in ["CON", "nul", "COM1", "lpt9.txt", "a..b", "target."] {
+            let mut req = Request::new(".", "cargo-offhost");
+            req.targets.push(bad.into());
+            assert!(
+                validate(&req).is_err(),
+                "expected target '{bad}' to be rejected"
+            );
+        }
+        let mut ok = Request::new(".", "cargo-offhost");
+        ok.targets.push("x86_64-pc-windows-msvc".into());
+        ok.targets.push("aarch64-apple-ios14.0".into());
+        assert!(validate(&ok).is_ok());
     }
 }

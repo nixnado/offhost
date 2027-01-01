@@ -23,6 +23,92 @@ pub(crate) fn redirected(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
+/// Normalize a path for equality/map-key comparison.
+/// On Windows, strips `\\?\` verbatim prefixes, normalizes `/` to `\`, strips trailing
+/// separators (preserving drive roots), and lowercases so casing or prefix differences never
+/// cause mismatches.
+pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            raw.into_owned()
+        };
+        let normalized = stripped.replace('/', "\\");
+        let trimmed = normalized.trim_end_matches('\\');
+        if trimmed.len() == 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+        {
+            return PathBuf::from(format!("{}\\", trimmed.to_lowercase()));
+        }
+        PathBuf::from(trimmed.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Atomically replace `dest` with `src`, clearing `readonly` and retrying briefly on transient
+/// Windows sharing/access violations (such as antivirus scans).
+pub(crate) fn rename_replace(src: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dest)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                // Windows-only: clears FILE_ATTRIBUTE_READONLY (does not affect ACLs or Unix modes).
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(dest, perms);
+            }
+        }
+
+        let mut delay_ms = 10u64;
+        for attempt in 0..6 {
+            match fs::rename(src, dest) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 5
+                        && (e.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(
+                                e.raw_os_error(),
+                                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                            )) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    delay_ms = delay_ms.saturating_mul(2);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        fs::rename(src, dest)
+    }
+}
+
+/// Create a unique sibling temporary path in the same directory as `dest`.
+pub(crate) fn sibling_temp_path(dest: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = dest
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".to_owned());
+    dest.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
+}
+
 // Refuse redirected paths in the tree we own. The Cargo target directory
 // itself may be a symlink chosen by the user.
 pub(crate) fn reject_link(path: &Path) -> Result<(), Error> {
@@ -161,23 +247,34 @@ fn place(program: &Program, file: &Path) -> Result<(), Error> {
         fs::create_dir_all(folder).map_err(failed)?;
     }
     #[cfg(unix)]
-    if fs::read_link(file).is_ok_and(|dest| dest == program_path) {
-        return Ok(());
+    {
+        if fs::read_link(file).is_ok_and(|dest| dest == program_path) {
+            return Ok(());
+        }
+        match fs::remove_file(file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
+            _ => {}
+        }
+        std::os::unix::fs::symlink(program_path, file).map_err(failed)
     }
     // Rewriting an executable on every run costs disk writes and virus scans on Windows.
     #[cfg(not(unix))]
-    if program.copied_to(file) {
-        return Ok(());
+    {
+        reject_link(file)?;
+        if program.copied_to(file) {
+            return Ok(());
+        }
+        let temp = sibling_temp_path(file);
+        if let Err(error) = fs::copy(program_path, &temp) {
+            let _ = fs::remove_file(&temp);
+            return Err(failed(error));
+        }
+        if let Err(error) = rename_replace(&temp, file) {
+            let _ = fs::remove_file(&temp);
+            return Err(failed(error));
+        }
+        Ok(())
     }
-    match fs::remove_file(file) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
-        _ => {}
-    }
-    #[cfg(unix)]
-    let placed = std::os::unix::fs::symlink(program_path, file);
-    #[cfg(not(unix))]
-    let placed = fs::copy(program_path, file).map(|_| ());
-    placed.map_err(failed)
 }
 
 /// Headers and libraries that say OpenSSL 3.0 is installed. Its Rust bindings only read the
@@ -206,15 +303,20 @@ fn openssl(headers: &Path, libraries: &Path) -> Result<(), Error> {
         if fs::read(&file).is_ok_and(|now| now == content.as_bytes()) {
             continue;
         }
-        // Replace the directory entry so an existing hard link is never truncated.
+        // Replace the directory entry atomically so an existing hard link is never truncated.
         let failed = |e| Error::Io(file.clone(), e);
-        if file.exists() {
-            fs::remove_file(&file).map_err(failed)?;
-        }
+        let temp = sibling_temp_path(&file);
         use std::io::Write;
-        fs::File::create_new(&file)
-            .and_then(|mut f| f.write_all(content.as_bytes()))
-            .map_err(failed)?;
+        let write_result =
+            fs::File::create_new(&temp).and_then(|mut f| f.write_all(content.as_bytes()));
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp);
+            return Err(failed(error));
+        }
+        if let Err(error) = rename_replace(&temp, &file) {
+            let _ = fs::remove_file(&temp);
+            return Err(failed(error));
+        }
     }
     Ok(())
 }
