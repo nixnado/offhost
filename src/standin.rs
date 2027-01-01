@@ -317,14 +317,12 @@ fn uses_headers(args: &[OsString], headers: &Path) -> bool {
     })
 }
 
-fn openssl_probe(args: &[OsString]) -> bool {
+fn openssl_probe(inputs: &[&Path]) -> bool {
     let source = Path::new("build/expando.c");
-    let source_key = crate::environment::normalize_path_key(source);
+    let [input] = inputs else { return false };
     std::env::var_os("CARGO_PKG_NAME").as_deref() == Some(OsStr::new("openssl-sys"))
-        && args.iter().any(|arg| {
-            let p = Path::new(arg);
-            p == source || crate::environment::normalize_path_key(p).ends_with(&source_key)
-        })
+        && fs::canonicalize(input)
+            .is_ok_and(|path| fs::canonicalize(source).is_ok_and(|expected| expected == path))
         && fs::read_to_string(source).is_ok_and(|text| {
             text.contains("#include <openssl/opensslv.h>")
             && text.contains("RUST_VERSION_NEW_OPENSSL_")
@@ -353,17 +351,18 @@ fn preprocess(args: &[OsString]) -> io::Result<i32> {
     // Windows looks in the executable's own directory, which contains our cc.exe.
     let default = if cfg!(windows) { "clang" } else { "cc" };
     let host = std::env::var_os(HOST_CC).unwrap_or_else(|| default.into());
+    let (flags, inputs) = portable(args);
     let expanded = Command::new(host)
         .env(PREPROCESSING, "1")
         .arg("-E")
-        .args(portable(args))
+        .args(flags)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
     match expanded {
         Ok(result) if result.status.success() => io::stdout().write_all(&result.stdout)?,
         Err(error)
-            if error.kind() == io::ErrorKind::NotFound && simulated && openssl_probe(args) =>
+            if error.kind() == io::ErrorKind::NotFound && simulated && openssl_probe(&inputs) =>
         {
             println!("RUST_VERSION_NEW_OPENSSL_3_0_0");
         }
@@ -394,7 +393,8 @@ fn resource_script(args: &[OsString]) -> Option<&Path> {
 
 /// Include folders, definitions and source files.
 /// Translates MSVC `/I`, `/D` and `/U` flags to `-I`, `-D` and `-U` for the host preprocessor.
-fn portable(args: &[OsString]) -> Vec<OsString> {
+fn portable(args: &[OsString]) -> (Vec<OsString>, Vec<&Path>) {
+    let mut inputs = Vec::new();
     let mut kept = Vec::new();
     let mut args = args.iter();
     while let Some(argument) = args.next() {
@@ -402,6 +402,10 @@ fn portable(args: &[OsString]) -> Vec<OsString> {
         if matches!(text.as_ref(), "-I" | "-D" | "-U" | "-isystem" | "-include") {
             kept.push(argument.clone());
             kept.extend(args.next().cloned());
+        } else if Path::new(argument).is_absolute() && is_source(Path::new(argument)) {
+            // A Unix source such as /Users/me/sample.c also starts with an MSVC switch.
+            inputs.push(Path::new(argument));
+            kept.push(argument.clone());
         } else if let Some(rest) = text.strip_prefix('/')
             && matches!(rest, "I" | "D" | "U")
         {
@@ -414,13 +418,14 @@ fn portable(args: &[OsString]) -> Vec<OsString> {
             .or_else(|| text.strip_prefix("/U").map(|r| format!("-U{r}")))
         {
             kept.push(OsString::from(rest));
-        } else if ["-I", "-D", "-U"].iter().any(|flag| text.starts_with(flag))
-            || is_source(Path::new(argument))
-        {
+        } else if ["-I", "-D", "-U"].iter().any(|flag| text.starts_with(flag)) {
+            kept.push(argument.clone());
+        } else if is_source(Path::new(argument)) && !text.starts_with('-') {
+            inputs.push(Path::new(argument));
             kept.push(argument.clone());
         }
     }
-    kept
+    (kept, inputs)
 }
 
 /// Says that every library exists, in the lowest version asked for, with nothing to link.
@@ -536,7 +541,7 @@ mod tests {
 
     #[test]
     fn preprocessing_drops_the_other_platform() {
-        let kept = portable(&args(&[
+        let (kept, _) = portable(&args(&[
             "--target=x86_64-pc-windows-msvc",
             "-m64",
             "-I",
