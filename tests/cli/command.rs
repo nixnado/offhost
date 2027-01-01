@@ -15,9 +15,11 @@ fn preprocessor_preserves_absolute_source_paths() {
         .output()
         .unwrap();
     assert!(output.status.success());
+    // GNU echo consumes the leading -E, while BSD echo prints it.
+    let args = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
-        output.stdout,
-        b"-E -UOLD -DVALUE=1 -Iinc /Users/me/sample.c\n"
+        args.strip_prefix("-E ").unwrap_or(&args).trim_end(),
+        "-UOLD -DVALUE=1 -Iinc /Users/me/sample.c"
     );
 }
 
