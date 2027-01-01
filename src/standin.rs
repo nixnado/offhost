@@ -257,6 +257,7 @@ fn linked(args: &[OsString]) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for argument in args.iter().filter_map(|argument| argument.to_str()) {
         if let Some(file) = argument.strip_prefix('@') {
+            crate::environment::reject_non_regular_or_link(Path::new(file))?;
             let mut bytes = Vec::new();
             fs::File::open(file)?
                 .take(MAX_RESPONSE_FILE_BYTES + 1)
@@ -591,5 +592,32 @@ mod tests {
         file.set_len(MAX_RESPONSE_FILE_BYTES + 1024).unwrap();
         let err = linked(&args(&[&format!("@{}", huge.display())])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_rejects_non_regular_and_symlinked_response_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = folder.path().join("real.rsp");
+        fs::write(&real, "/OUT:a.exe\n").unwrap();
+        let link = folder.path().join("link.rsp");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(linked(&args(&[&format!("@{}", link.display())])).is_err());
+        assert!(linked(&args(&["@/dev/null"])).is_err());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn header_detection_matches_macos_tmp_and_private_tmp() {
+        let headers = Path::new("/private/tmp/offhost-test-headers/include");
+        assert!(uses_headers(
+            &args(&["-I", "/tmp/offhost-test-headers/include", "a.c"]),
+            headers
+        ));
+        assert!(uses_headers(
+            &args(&["-I/tmp/offhost-test-headers/include", "a.c"]),
+            headers
+        ));
     }
 }

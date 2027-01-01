@@ -84,12 +84,12 @@ fn is_skippable_watch_error(error: &io::Error) -> bool {
 }
 
 fn name_matches(name: &std::ffi::OsStr, expected: &str) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_vendor = "apple"))]
     {
         name.to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(expected))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_vendor = "apple")))]
     {
         name == expected
     }
@@ -112,8 +112,10 @@ fn snapshot(root: &Path, target: &Path) -> io::Result<Snapshot> {
                 Err(e) => return Err(e),
             };
             let path = entry.path();
+            let file_name = entry.file_name();
             if crate::environment::normalize_path_key(&path) == target_key
-                || name_matches(&entry.file_name(), ".git")
+                || name_matches(&file_name, ".git")
+                || name_matches(&file_name, ".DS_Store")
             {
                 continue;
             }
@@ -214,5 +216,29 @@ mod tests {
         fs::rename(&tmp, &file).unwrap();
         let after = snapshot(root, &target).unwrap();
         assert_ne!(before.get(&file), after.get(&file));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn snapshot_skips_ds_store_and_matches_private_prefixed_target_on_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "a").unwrap();
+        let custom_target = root.join("custom-out");
+        fs::create_dir_all(&custom_target).unwrap();
+        fs::write(custom_target.join("artifact.rlib"), "x").unwrap();
+
+        // Pass canonicalized target while walking the non-canonicalized root (e.g. /var vs /private/var).
+        let canon_target = fs::canonicalize(&custom_target).unwrap();
+        let before = snapshot(root, &canon_target).unwrap();
+        assert!(before.keys().any(|p| p.ends_with("lib.rs")));
+        assert!(!before.keys().any(|p| p.ends_with("artifact.rlib")));
+
+        // Finder creating or updating `.DS_Store` must not trigger a spurious rebuild.
+        fs::write(root.join(".DS_Store"), b"finder-meta-v1").unwrap();
+        fs::write(root.join("src/.DS_Store"), b"finder-meta-v2").unwrap();
+        let after = snapshot(root, &canon_target).unwrap();
+        assert_eq!(before, after);
     }
 }

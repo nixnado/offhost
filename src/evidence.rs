@@ -187,4 +187,42 @@ mod tests {
         std::os::unix::fs::symlink(&real, clean_log.with_extension("json")).unwrap();
         assert!(collect(&clean_log, &scripts, &mut report).is_err());
     }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn evidence_matches_var_and_private_var_out_dir_on_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("build/pkg/out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(dir.path().join("build/pkg/invoked.timestamp"), b"").unwrap();
+
+        let canon_out = fs::canonicalize(&out_dir).unwrap();
+        let non_canon_out = canon_out
+            .strip_prefix("/private")
+            .map(|rest| Path::new("/").join(rest))
+            .unwrap_or_else(|_| out_dir.clone());
+
+        let log = dir.path().join("stand-ins.log");
+        let line = serde_json::to_string(&(Some(non_canon_out), "C compiler")).unwrap();
+        fs::write(&log, format!("{line}\n")).unwrap();
+
+        let mut scripts = BTreeMap::new();
+        scripts.insert(canon_out, "pkg".to_owned());
+        let mut report = TargetReport {
+            target: "x86_64-unknown-linux-gnu".into(),
+            outcome: Outcome::Passed,
+            reason: None,
+            reason_code: None,
+            checked: vec![],
+            diagnostics: vec![],
+            stand_ins: vec![],
+            stand_ins_by_package: BTreeMap::new(),
+            elapsed_ms: 0,
+        };
+        collect(&log, &scripts, &mut report).unwrap();
+        assert_eq!(
+            report.stand_ins_by_package.get("pkg").map(Vec::as_slice),
+            Some(&["C compiler".to_owned()][..])
+        );
+    }
 }

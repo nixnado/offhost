@@ -24,9 +24,10 @@ pub(crate) fn redirected(meta: &fs::Metadata) -> bool {
 }
 
 /// Normalize a path for equality/map-key comparison.
-/// On Windows, strips `\\?\` verbatim prefixes, normalizes `/` to `\`, strips trailing
-/// separators (preserving drive roots), and lowercases so casing or prefix differences never
-/// cause mismatches.
+/// - On Windows: strips `\\?\` verbatim prefixes, normalizes `/` to `\`, strips trailing
+///   separators (preserving drive roots), and lowercases.
+/// - On Apple platforms: resolves existing prefixes via `canonicalize` so `/var` vs `/private/var`,
+///   `/tmp` vs `/private/tmp`, and case-insensitive APFS spelling differences compare equal.
 pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -48,7 +49,33 @@ pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
         }
         PathBuf::from(trimmed.to_lowercase())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_vendor = "apple")]
+    {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
+        let mut tail = Vec::new();
+        let mut cur = path;
+        while let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon) = fs::canonicalize(parent) {
+                let mut out = canon;
+                for part in tail.into_iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            cur = parent;
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(any(windows, target_vendor = "apple")))]
     {
         path.to_path_buf()
     }
@@ -176,7 +203,18 @@ pub(crate) fn stand_ins(
     let headers = tools.join("openssl/include");
     let libraries = tools.join("openssl/lib");
     let suffix = std::env::consts::EXE_SUFFIX;
-    let program = Program::new(program);
+    // Resolve relative program paths before creating symlinks inside `tools/`, which live in a
+    // different directory from the caller's working directory.
+    let resolved_program = fs::canonicalize(program).unwrap_or_else(|_| {
+        if program.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(program))
+                .unwrap_or_else(|_| program.to_path_buf())
+        } else {
+            program.to_path_buf()
+        }
+    });
+    let program = Program::new(&resolved_program);
     let place = |file: PathBuf| place(&program, &file).map(|()| file);
 
     let mut env = BTreeMap::new();
@@ -435,5 +473,54 @@ mod tests {
             assert!(reject_non_regular_or_link(&link).is_err());
             assert!(reject_non_regular_or_link(Path::new("/dev/null")).is_err());
         }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_normalize_path_key_unifies_private_symlinks_and_dangling_tails() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("file.txt");
+        fs::write(&leaf, b"ok").unwrap();
+
+        // `/tmp` and `/private/tmp` (and `/var` vs `/private/var`) must normalize identically
+        // for both existing and not-yet-created descendants.
+        assert_eq!(
+            normalize_path_key(Path::new("/tmp")),
+            normalize_path_key(Path::new("/private/tmp"))
+        );
+        assert_eq!(
+            normalize_path_key(Path::new("/tmp/offhost-nonexistent-child/sub")),
+            normalize_path_key(Path::new("/private/tmp/offhost-nonexistent-child/sub"))
+        );
+        assert_eq!(
+            normalize_path_key(Path::new("/var/folders")),
+            normalize_path_key(Path::new("/private/var/folders"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stand_ins_resolves_relative_program_and_rejects_unexpected_path_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-offhost");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let target_dir = dir.path().join("target/x86_64-pc-windows-msvc");
+        let log = target_dir.join("stand-ins.log");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        // Positive: stand_ins places working symlinks and sets up PATH for -msvc targets.
+        let env = stand_ins(&bin, &target_dir, "x86_64-pc-windows-msvc", &log).unwrap();
+        let cc_path = PathBuf::from(
+            env.get(std::ffi::OsStr::new("CC_x86_64_pc_windows_msvc"))
+                .unwrap(),
+        );
+        assert!(
+            cc_path.is_file(),
+            "stand-in symlink must resolve to target binary"
+        );
+
+        // Negative: an unexpected program planted in tools/path must be rejected.
+        fs::write(target_dir.join("tools/path/evil"), b"#!/bin/sh\n").unwrap();
+        assert!(stand_ins(&bin, &target_dir, "x86_64-pc-windows-msvc", &log).is_err());
     }
 }

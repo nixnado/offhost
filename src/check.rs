@@ -298,23 +298,26 @@ fn check_one(
         stand_ins_by_package: Default::default(),
         elapsed_ms: 0,
     };
-    match ask(
-        "rustc",
-        &request.project,
-        &["--print", "target-libdir", "--target", target],
-    ) {
-        Ok(folder) if Path::new(folder.trim()).is_dir() => {}
-        Ok(_) => {
-            report.reason_code = Some(UncheckedReason::MissingTarget);
-            report.reason = Some(format!(
-                "the standard library for this target is not installed; run `rustup target add {target}`"
-            ));
-            return Ok(report);
-        }
-        Err(error) => {
-            report.reason_code = Some(UncheckedReason::ToolchainFailure);
-            report.reason = Some(error.to_string());
-            return Ok(report);
+    // The host toolchain was already verified by `host_triple`; skip a redundant `rustc` spawn.
+    if target != host {
+        match ask(
+            "rustc",
+            &request.project,
+            &["--print", "target-libdir", "--target", target],
+        ) {
+            Ok(folder) if Path::new(folder.trim()).is_dir() => {}
+            Ok(_) => {
+                report.reason_code = Some(UncheckedReason::MissingTarget);
+                report.reason = Some(format!(
+                    "the standard library for this target is not installed; run `rustup target add {target}`"
+                ));
+                return Ok(report);
+            }
+            Err(error) => {
+                report.reason_code = Some(UncheckedReason::ToolchainFailure);
+                report.reason = Some(error.to_string());
+                return Ok(report);
+            }
         }
     }
     let folder = workspace.folder.join(target);
@@ -322,6 +325,14 @@ fn check_one(
     reject_link(&workspace.folder)?;
     reject_link(&folder)?;
     fs::create_dir_all(&folder).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(&folder).map_err(failed)?;
+        if !crate::environment::redirected(&meta) && (meta.permissions().mode() & 0o777) != 0o700 {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).map_err(failed)?;
+        }
+    }
     let lock_path = folder.join(".offhost.lock");
     crate::environment::reject_non_regular_or_link(&lock_path).map_err(failed)?;
     // Cargo's lock does not cover tool installation or collection of build evidence.
